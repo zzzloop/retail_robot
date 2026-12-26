@@ -7,8 +7,8 @@ class MockVLA:
     def __init__(self, config):
         self.config = config
 
-    async def infer(self, product_id, prompt, feedback, on_sent):
-        prompt = validate_prompt(product_id, prompt)
+    async def infer(self, product_id, arm, prompt, feedback, on_sent):
+        prompt = validate_prompt(product_id, arm, prompt)
         if len(feedback.model_state) != self.config["state_dim"]:
             raise ValueError("模拟状态维度错误")
         on_sent(prompt)

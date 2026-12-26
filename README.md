@@ -32,12 +32,14 @@
 
 客户端沿用 OpenPI WebSocket 和 MessagePack 编码。模型坐标系、关节顺序、单位、绝对或增量动作、图像大小和 HWC 或 CHW 布局由实际训练接口决定。适配器应提交按训练输入预处理的 uint8 图像和未额外归一化的状态。控制器要按实际动作语义执行，每个执行步独立核对设备联锁。
 
+订单带有 left 或 right。工控机会同时校验商品、手臂和英文抓取指令。OpenPI 继续使用约定的图像、状态与固定英文 prompt；选臂随订单传给硬件适配器。左、右演示均使用对应的[固定训练指令](https://github.com/zzzloop/retail_server/blob/main/products.json)，两种手臂的输出由同一套动作维度和接口描述。
+
 ## 接入实验室硬件
 
 1. 依据 hardware/base.py 接入真实硬件，提供 RobotHardware 子类，通过 hardware.adapter 模块:类加载。feedback 返回新鲜的驻停反馈、模型状态、图像和可用关节/夹爪反馈。没有测量依据时返回未知，控制器报告未知驻停时会中止抓取或交付。
-2. 在硬件适配器实现 set_base_motion 的互斥授权和关断。None 代表禁止任何主动底盘运动，manual 和 external 只授权对应的控制来源。apply_action 必须保留设备限位、控制器 watchdog 和现有硬件急停，并在发出每步前独立判断底盘联锁。异步调用须及时返回或取消，同步 SDK 要放在适配器自己的控制线程中并保证迟到指令失效。
-3. hold 须返回真实控制器进入保持的确认，preserve_grip 为 true 时保持夹持。release_to_operator 只在前台驻停、操作员已经确认安全接收后被调用，适配器同时核对本机交付联锁。place_product 预留给以后独立验证过的放置技能。
-4. 优先用 pick.mode: manual。操作员检查商品已抓牢、机械臂已撤离且处于安全运输姿态，再确认。若能够提供可靠反馈，可配置 feedback 模式的 transport_joints、joint_tolerance、max_joint_speed 和 gripper_ranges，并由硬件提供真实 shelf_clear。反馈模式要求连续稳定样本。人工确认仍会核对驻停、可读取的撤离反馈和已配置的运输姿态。
+2. 在硬件适配器实现 set_base_motion 的互斥授权和关断。None 代表禁止任何主动底盘运动，manual 和 external 只授权对应的控制来源。apply_action(action, arm=...) 只向所选手臂及夹爪下发命令，另一臂和夹爪保持。若模型输出包含双臂，按真实动作字段提取被选中的通道。执行仍需保留设备限位、控制器 watchdog 和现有硬件急停，每步独立判断底盘联锁。异步调用须及时返回或取消，同步 SDK 要放在适配器自己的控制线程中并保证迟到指令失效。
+3. hold 须返回真实控制器进入保持的确认，preserve_grip 为 true 时保持夹持。release_to_operator(arm=...) 在前台驻停且操作员确认安全接收后被调用，只释放订单选择的夹爪。适配器同时核对本机交付联锁。place_product 预留给以后独立验证过的放置技能。
+4. 优先用 pick.mode: manual。操作员检查商品已抓牢、机械臂已撤离且处于安全运输姿态，再确认。feedback(arm=...) 返回模型需要的完整状态，以及所选臂的夹爪数据和真实 shelf_clear。必须在 Feedback.gripper_arm 填写这组夹爪数据的实际来源侧，工控机会核对它与订单一致。可分别在 pick.arm_profiles.left 和 pick.arm_profiles.right 配置 transport_joints、joint_tolerance、max_joint_speed、gripper_ranges，覆盖公共配置。运输关节向量与 feedback.joint_positions 使用同一维度、顺序和单位。反馈模式要求连续稳定样本；人工确认仍会核对驻停、可读取的撤离反馈和已配置的运输姿态。
 5. 有预览需求时，实现 camera_previews，返回 head、left_wrist、right_wrist 的缓存 JPEG，单帧不超过约 200 KB。将 camera_preview_seconds 设为 1 起步，按带宽和设备负载调整。
 6. 在底盘固定条件下验证抓取、动作失效和夹持保持后，再尝试 manual 往返。实机配置需同时设置 hardware_mode: real、vla_mode: openpi、navigation_mode: manual 或 external、real_motion_enabled: true，并提供真实适配器、模型字段及独立通信令牌。实机失败或取消后会在工控机锁定新任务。由现场操作员检查并恢复设备，之后重启工控机，适配器 ready 通过才重新接单。
 
@@ -46,3 +48,5 @@
 ## 本地执行器验证
 
     python -m unittest discover -s scripts -p "check_safety.py"
+
+升级双臂协议时，先结束当前订单，再更新并重启服务器和工控机。不同协议的进程无法配对。

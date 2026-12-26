@@ -14,8 +14,8 @@ from navigation.manual import ManualNavigation
 from navigation.mock import MockNavigation
 from server_client import ServerClient
 from task_engine import TaskEngine
-from vla.client import OpenPIClient
-from vla.completion import CompletionDetector
+from vla.client import ARMS, OpenPIClient
+from vla.completion import pick_settings
 from vla.executor import ActionExecutor
 from vla.mock import MockVLA
 
@@ -80,6 +80,18 @@ def prepare_config(config):
         raise ValueError("抓取完成判定方式与硬件模式不兼容")
     if not positive_integer(pick["stable_samples"]) or not positive(pick["timeout_seconds"]):
         raise ValueError("抓取稳定采样数与超时必须为正数")
+    profiles = pick.get("arm_profiles", {})
+    if not isinstance(profiles, dict) or set(profiles) - set(ARMS):
+        raise ValueError("pick.arm_profiles 只接受 left 和 right 配置")
+    fields = {"transport_joints", "joint_tolerance", "max_joint_speed", "gripper_ranges"}
+    if any(not isinstance(profile, dict) or set(profile) - fields for profile in profiles.values()):
+        raise ValueError("手臂配置只接受运输关节、误差阈值、速度阈值和夹爪反馈范围")
+    for arm in ARMS:
+        check_pick_profile(pick_settings(pick, arm))
+    return config
+
+
+def check_pick_profile(pick):
     joints = pick["transport_joints"]
     if joints is not None:
         if (not isinstance(joints, list) or not joints or
@@ -89,14 +101,13 @@ def prepare_config(config):
             raise ValueError("配置运输关节后须指定位置容差和关节速度阈值")
     if pick["mode"] == "feedback":
         ranges = pick["gripper_ranges"]
-        if joints is None or not ranges:
+        if joints is None or not isinstance(ranges, dict) or not ranges:
             raise ValueError("自动完成判定需要真实运输姿态、关节阈值和夹爪反馈区间")
         for limits in ranges.values():
             if (not isinstance(limits, list) or len(limits) != 2
                     or any(type(v) not in {int, float} or not isfinite(v) for v in limits)
                     or limits[0] > limits[1]):
                 raise ValueError("gripper_ranges 须为已标定的最小值和最大值")
-    return config
 
 
 def check_model_fields(settings):
@@ -132,8 +143,7 @@ async def run(config):
         vla = OpenPIClient(config["vla"])
     client = ServerClient(config)
     executor = ActionExecutor(config["vla"])
-    engine = TaskEngine(config, navigation, hardware, vla, executor,
-                        CompletionDetector(config["pick"], executor.period), client.live)
+    engine = TaskEngine(config, navigation, hardware, vla, executor, client.live)
 
     components = [asyncio.create_task(coro) for coro in (engine.run(), client.run(engine), engine.preview_loop())]
     try:

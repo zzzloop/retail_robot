@@ -2,6 +2,10 @@ from math import isfinite
 from time import monotonic
 
 
+def pick_settings(config, arm):
+    return {**config, **config.get("arm_profiles", {}).get(arm, {})}
+
+
 class CompletionDetector:
     def __init__(self, config, period):
         self.config = config

@@ -13,6 +13,7 @@ class Feedback:
     gripper: dict[str, float] = field(default_factory=dict)
     shelf_clear: bool | None = None
     simulated_pick: bool = False
+    gripper_arm: str | None = None
 
 
 class RobotHardware(ABC):
@@ -21,24 +22,24 @@ class RobotHardware(ABC):
         """Check real hardware readiness and operator arm/clearance before accepting a task."""
 
     @abstractmethod
-    async def feedback(self, *, images: bool = False) -> Feedback:
-        """Return fresh measured stationarity, robot state and optional model frames."""
+    async def feedback(self, *, images: bool = False, arm: str | None = None) -> Feedback:
+        """Return fresh state and frames. For arm-specific feedback, set gripper_arm to the measured side."""
 
     @abstractmethod
     async def set_base_motion(self, owner: str | None) -> bool:
         """Select exactly one owner ('manual', 'external', 'mock'), or inhibit all motion."""
 
     @abstractmethod
-    async def apply_action(self, action: tuple[float, ...]) -> None:
-        """Apply one policy action with native limits, feedback interlocks, and watchdog."""
+    async def apply_action(self, action: tuple[float, ...], *, arm: str) -> None:
+        """Move only the selected arm and gripper. Keep the opposite arm and gripper in hold."""
 
     @abstractmethod
     async def hold(self, *, preserve_grip: bool) -> bool:
-        """Secure current arm state, preserving the gripper without issuing a new pick action."""
+        """Hold both arms, preserving the grippers when requested without a new pick action."""
 
     @abstractmethod
-    async def release_to_operator(self) -> bool:
-        """Release only at the counter after an operator confirms safe support."""
+    async def release_to_operator(self, *, arm: str) -> bool:
+        """Open only the selected gripper after the handover interlocks pass."""
 
     async def camera_previews(self) -> dict[str, bytes]:
         """Optional cached JPEG snapshots of head, left_wrist and right_wrist."""

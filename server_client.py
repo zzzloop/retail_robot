@@ -6,6 +6,7 @@ import httpx
 
 
 logger = logging.getLogger(__name__)
+PROTOCOL_VERSION = 2
 
 
 class ServerClient:
@@ -30,6 +31,10 @@ class ServerClient:
                     )
                     response.raise_for_status()
                     reply = response.json()
+                    if not isinstance(reply, dict) or reply.get("protocol_version") != PROTOCOL_VERSION:
+                        raise ValueError("服务器协议版本不匹配，请同时更新两个项目")
+                    if type(reply.get("accepted")) is not bool or not isinstance(reply.get("controls"), list):
+                        raise ValueError("服务器响应格式无效")
                     if reply["accepted"]:
                         self.deadline = started + self.config["lease_seconds"]
                     else:
@@ -37,6 +42,7 @@ class ServerClient:
                     engine.receive(reply)
                 except (httpx.HTTPError, asyncio.TimeoutError, ValueError, KeyError) as exc:
                     self.deadline = 0.0
+                    engine.peer_compatible = False
                     engine.connection_failed()
                     if not failed:
                         logger.warning("零售服务器通信中断：%s", exc)

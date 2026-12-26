@@ -3,8 +3,11 @@ import unittest
 from time import monotonic
 
 from hardware.base import Feedback
+from hardware.mock import MockRobot
 from navigation.manual import ManualNavigation
-from vla.completion import CompletionDetector
+from task_engine import TaskEngine
+from vla.client import PROMPTS, validate_prompt
+from vla.completion import CompletionDetector, pick_settings
 from vla.executor import ActionExecutor
 
 
@@ -41,6 +44,36 @@ class ExecutorTests(unittest.IsolatedAsyncioTestCase):
 
 
 class InterlockTests(unittest.IsolatedAsyncioTestCase):
+    async def test_selected_gripper_is_the_only_gripper_that_can_release(self):
+        robot = MockRobot({"state_dim": 3, "complete_after_steps": 1})
+        for arm, other in (("left", "right"), ("right", "left")):
+            await robot.apply_action((0.0, 0.0), arm=arm)
+            self.assertTrue((await robot.feedback(arm=arm)).simulated_pick)
+            self.assertFalse((await robot.feedback(arm=other)).simulated_pick)
+            with self.assertRaises(RuntimeError):
+                await robot.apply_action((0.0, 0.0), arm=other)
+            self.assertFalse(await robot.release_to_operator(arm=other))
+            self.assertTrue(await robot.release_to_operator(arm=arm))
+
+    async def test_prompt_and_transport_settings_are_tied_to_selected_arm(self):
+        prompt = PROMPTS["chips_blue"]["left"]
+        self.assertEqual(validate_prompt("chips_blue", "left", prompt), prompt)
+        with self.assertRaises(ValueError):
+            validate_prompt("chips_blue", "right", prompt)
+        pick = {"transport_joints": [0.0], "arm_profiles": {"left": {"transport_joints": [1.0]}}}
+        self.assertEqual(pick_settings(pick, "left")["transport_joints"], [1.0])
+        self.assertEqual(pick_settings(pick, "right")["transport_joints"], [0.0])
+
+    async def test_other_arm_feedback_is_rejected(self):
+        class MixedUpFeedback(MockRobot):
+            async def feedback(self, *, images=False, arm=None):
+                return Feedback(base_stopped=True, gripper_arm="right")
+
+        config = {"navigation_mode": "mock", "hardware_mode": "mock", "hardware_call_timeout_seconds": 1}
+        engine = TaskEngine(config, None, MixedUpFeedback({}), None, None, lambda: True)
+        with self.assertRaisesRegex(RuntimeError, "反馈侧"):
+            await engine._pick_feedback("left")
+
     async def test_manual_accepts_only_current_target(self):
         nav = ManualNavigation()
         shelf = asyncio.create_task(nav.navigate_to("shelf_1"))

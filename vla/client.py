@@ -1,19 +1,22 @@
 import os
 
 
-PROMPTS = {
-    "chips_red": "Pick up a red can of potato chips.",
-    "chips_blue": "Pick up a blue can of potato chips.",
-    "chips_green": "Pick up a green can of potato chips.",
-    "chips_yellow": "Pick up a yellow can of potato chips.",
-    "water_soluble_c100": "Pick up a Water-Soluble C100 drink.",
-    "vitamin_drink": "Pick up a vitamin drink."
+ARMS = ("left", "right")
+TARGETS = {
+    "chips_red": "a red can of potato chips",
+    "chips_blue": "a blue can of potato chips",
+    "chips_green": "a green can of potato chips",
+    "chips_yellow": "a yellow can of potato chips",
+    "water_soluble_c100": "a Water-Soluble C100 drink",
+    "vitamin_drink": "a vitamin drink",
 }
+PROMPTS = {product: {arm: f"Pick up {target} with your {arm} arm." for arm in ARMS}
+           for product, target in TARGETS.items()}
 
 
-def validate_prompt(product_id, prompt):
-    if product_id not in PROMPTS or PROMPTS[product_id] != prompt:
-        raise ValueError("商品对应的固定 π0.5 指令校验失败")
+def validate_prompt(product_id, arm, prompt):
+    if product_id not in PROMPTS or arm not in ARMS or PROMPTS[product_id][arm] != prompt:
+        raise ValueError("商品、执行手臂和固定 π0.5 指令不匹配")
     return prompt
 
 
@@ -55,8 +58,8 @@ class OpenPIClient:
             observation.update(images)
         return observation
 
-    async def infer(self, product_id, prompt, feedback, on_sent):
-        prompt = validate_prompt(product_id, prompt)
+    async def infer(self, product_id, arm, prompt, feedback, on_sent):
+        prompt = validate_prompt(product_id, arm, prompt)
         observation = self._observation(feedback, prompt)
         if self.ws is None:
             api_key = os.getenv(self.config["api_key_env"])

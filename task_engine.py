@@ -6,7 +6,9 @@ from datetime import datetime, timezone
 from time import monotonic, perf_counter
 from uuid import uuid4
 
-from vla.client import validate_prompt
+from server_client import PROTOCOL_VERSION
+from vla.client import ARMS, validate_prompt
+from vla.completion import CompletionDetector, pick_settings
 
 
 logger = logging.getLogger(__name__)
@@ -32,7 +34,7 @@ class PickConfirmed(Exception):
 
 
 class TaskEngine:
-    def __init__(self, config, navigation, hardware, vla, executor, completion, live):
+    def __init__(self, config, navigation, hardware, vla, executor, live):
         self.config = config
         self.mode = config["navigation_mode"]
         self.simulation = config["hardware_mode"] == "mock"
@@ -40,12 +42,12 @@ class TaskEngine:
         self.hardware = hardware
         self.vla = vla
         self.executor = executor
-        self.completion = completion
         self.live = live
         self.worker_id = uuid4().hex
         self.report = None
         self.assignment = None
         self.available = False
+        self.peer_compatible = False
         self.locked = False
         self.detail = "正在检查控制器"
         self.pending_controls = []
@@ -58,8 +60,10 @@ class TaskEngine:
 
     def packet(self):
         packet = {
-            "worker_id": self.worker_id, "navigation_mode": self.mode, "simulation": self.simulation,
-            "available": self.available and self.report is None and self.assignment is None,
+            "worker_id": self.worker_id, "protocol_version": PROTOCOL_VERSION,
+            "navigation_mode": self.mode, "simulation": self.simulation,
+            "available": (self.peer_compatible and self.available
+                          and self.report is None and self.assignment is None),
             "detail": self.detail, "task": deepcopy(self.report),
         }
         interval = self.config["camera_preview_seconds"]
@@ -69,6 +73,10 @@ class TaskEngine:
         return packet
 
     def receive(self, reply):
+        self.peer_compatible = reply.get("protocol_version") == PROTOCOL_VERSION
+        if not self.peer_compatible:
+            self.connection_failed()
+            return
         if self.report and reply.get("terminal_ack") == self.report["task_id"]:
             if self.report["phase"] in TERMINAL:
                 self.report = None
@@ -216,31 +224,39 @@ class TaskEngine:
         self.report["prompt_sent"] = prompt
         self._bump()
 
+    async def _pick_feedback(self, arm, *, images=False):
+        feedback = await self._hardware(self.hardware.feedback(images=images, arm=arm))
+        if feedback.base_stopped is not True:
+            raise RuntimeError("抓取期间底盘驻停反馈无效")
+        if feedback.gripper_arm != arm:
+            raise RuntimeError("夹爪反馈侧与订单指定手臂不一致")
+        return feedback
+
     async def _pick(self, order):
         target = order["station_id"]
-        prompt = validate_prompt(order["product_id"], order["prompt"])
+        arm = order["arm"]
+        prompt = validate_prompt(order["product_id"], arm, order["prompt"])
+        settings = pick_settings(self.config["pick"], arm)
+        completion = CompletionDetector(settings, self.executor.period)
         self._phase("VLA_PICK", 2, "正在抓取商品", target)
         self.report["pick_started_at"] = utc_now()
         self._bump()
-        self.completion.reset()
         session = self.executor.begin()
         gate = None
         automatic_done = False
-        deadline = monotonic() + self.config["pick"]["timeout_seconds"]
+        deadline = monotonic() + settings["timeout_seconds"]
         try:
             while not automatic_done:
                 self._guard(gate)
                 remaining = deadline - monotonic()
                 if remaining <= 0:
                     raise TimeoutError("抓取确认超时")
-                feedback = await self._hardware(self.hardware.feedback(images=True))
-                if feedback.base_stopped is not True:
-                    raise RuntimeError("抓取期间底盘驻停反馈无效")
+                feedback = await self._pick_feedback(arm, images=True)
                 self._guard(gate)
                 started = perf_counter()
                 try:
                     actions = await self._guarded(
-                        self.vla.infer(order["product_id"], prompt, feedback, self._mark_sent),
+                        self.vla.infer(order["product_id"], arm, prompt, feedback, self._mark_sent),
                         min(remaining, self.config["vla"]["inference_timeout_seconds"]), gate,
                     )
                 finally:
@@ -252,16 +268,14 @@ class TaskEngine:
                     self._guard(gate)
                     if monotonic() >= deadline:
                         raise TimeoutError("抓取确认超时")
-                    feedback = await self._hardware(self.hardware.feedback())
-                    if feedback.base_stopped is not True:
-                        raise RuntimeError("抓取期间底盘驻停反馈无效")
+                    feedback = await self._pick_feedback(arm)
                     self._guard(gate)
-                    if self.completion.observe(feedback):
+                    if completion.observe(feedback):
                         automatic_done = True
                         break
                     action = self.executor.pop(session)
-                    await self._hardware(self.hardware.apply_action(action))
-                    if (self.completion.mode == "manual" and gate is None
+                    await self._hardware(self.hardware.apply_action(action, arm=arm))
+                    if (completion.mode == "manual" and gate is None
                             and (not self.simulation or feedback.simulated_pick)):
                         gate = self._gate("confirm_pick", target, "确认商品已抓牢、机械臂已撤离并处于安全运输姿态")
         except PickConfirmed:
@@ -275,20 +289,20 @@ class TaskEngine:
         await self.vla.close()
         self._guard()
         if automatic_done:
-            self.report["pick_verification"] = "simulation" if self.completion.mode == "mock" else "feedback"
+            self.report["pick_verification"] = "simulation" if completion.mode == "mock" else "feedback"
         self._phase("VERIFY_PICK", 2, "动作块已清空，正在复核抓取、撤离及运输姿态", target)
-        self.completion.reset()
+        completion.reset()
         verify_deadline = monotonic() + self.config["base_stop_timeout_seconds"]
         while monotonic() < verify_deadline:
             self._guard()
-            feedback = await self._hardware(self.hardware.feedback())
-            if self.completion.observe(feedback, operator_confirmed=gate in self.confirmed):
+            feedback = await self._pick_feedback(arm)
+            if completion.observe(feedback, operator_confirmed=gate in self.confirmed):
                 self._phase("ARM_TRANSPORT_HOLD", 2, "机械臂已保持运输姿态并保留夹持", target)
                 return
             await asyncio.sleep(self.executor.period)
         raise RuntimeError("抓取、撤离或安全运输姿态复核失败")
 
-    async def _handover(self):
+    async def _handover(self, arm):
         self._phase("PRODUCT_HANDOVER", 4, "正在交付商品", "counter")
         if not self.simulation or self.mode == "manual":
             gate = self._gate("confirm_handover", "counter", "确认商品已被接稳或有安全支撑")
@@ -296,7 +310,7 @@ class TaskEngine:
         self._guard()
         feedback = await self._hardware(self.hardware.feedback())
         self._guard()
-        if feedback.base_stopped is not True or await self._hardware(self.hardware.release_to_operator()) is not True:
+        if feedback.base_stopped is not True or await self._hardware(self.hardware.release_to_operator(arm=arm)) is not True:
             raise RuntimeError("交付联锁未通过或夹爪释放未确认")
         self._phase("DONE", 5, "任务完成", "counter")
 
@@ -335,7 +349,9 @@ class TaskEngine:
         self._phase(terminal, self.report["step"], message)
 
     async def _execute(self, order):
-        self.report = {"task_id": order["task_id"], "sequence": 0, "step": 0, "wait": None,
+        arm = order.get("arm")
+        self.report = {"task_id": order["task_id"], "arm": arm if arm in ARMS else None,
+                       "sequence": 0, "step": 0, "wait": None,
                        "phase": "NAV_TO_SHELF", "message": "正在检查控制器",
                        "ack_controls": [], "operator_actions": [], "events": [], "inference_ms": []}
         self.pause = self.cancel = False
@@ -350,13 +366,13 @@ class TaskEngine:
                 raise ValueError("下单后的工控机模式发生变化")
             if order["station_id"] not in STATIONS or order["station_id"] == "counter":
                 raise ValueError("订单货架无效")
-            validate_prompt(order["product_id"], order["prompt"])
+            validate_prompt(order["product_id"], arm, order["prompt"])
             if not await self._hardware(self.hardware.ready()):
                 raise RuntimeError("硬件当前不接受新任务")
             await self._navigate(order["station_id"])
             await self._pick(order)
             await self._navigate("counter", returning=True)
-            await self._handover()
+            await self._handover(arm)
         except TaskPaused:
             verified = await self._safe_stop()
             self.report["safe_recovered"] = verified

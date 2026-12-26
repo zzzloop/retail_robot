@@ -31,6 +31,7 @@ pick:
   max_joint_speed: null
   stable_samples: 3
   gripper_ranges: {}          # 真实反馈字段: [真实最小值, 真实最大值]
+  arm_profiles: {}            # 可用 left/right 覆盖运输姿态和夹爪判定参数。
 
 vla:
   host: "127.0.0.1"
