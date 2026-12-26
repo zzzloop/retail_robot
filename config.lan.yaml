@@ -1,0 +1,61 @@
+server_url: "http://192.168.50.227:8080"
+robot_token: null                 # 两侧设置相同的 RETAIL_ROBOT_TOKEN。
+poll_seconds: 0.25
+request_timeout_seconds: 1.0
+lease_seconds: 1.5
+
+navigation_mode: mock
+hardware_mode: mock
+vla_mode: mock
+real_motion_enabled: false
+hardware_call_timeout_seconds: 0.8
+operator_timeout_seconds: 180
+base_stop_timeout_seconds: 3
+camera_preview_seconds: 0
+
+navigation:
+  move_seconds: 2.0
+  fail_at: []
+  external_adapter: null
+  external_options: {}
+
+hardware:
+  adapter: null
+  options: {}
+
+pick:
+  mode: mock
+  timeout_seconds: 45
+  transport_joints: null
+  joint_tolerance: null
+  max_joint_speed: null
+  stable_samples: 3
+  gripper_ranges: {}
+
+vla:
+  host: "192.168.50.227"
+  port: 8000
+  scheme: "ws"
+  api_key_env: "RETAIL_OPENPI_API_KEY"
+  checkpoint_config: null
+  checkpoint_dir: null
+  state_dim: null
+  action_dim: null
+  action_horizon: null
+  execute_steps: 8
+  control_hz: 20
+  inference_timeout_seconds: 8
+  action_max_age_seconds: 1.2
+  fields:
+    state: null
+    prompt: null
+    actions: "actions"
+    image_container: null
+    cameras: {}
+
+mock:
+  state_dim: 3
+  action_dim: 3
+  action_horizon: 12
+  inference_seconds: 0.25
+  complete_after_steps: 28

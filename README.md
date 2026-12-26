@@ -7,7 +7,13 @@
     python -m pip install -r requirements.txt
     python main.py
 
-默认连接 http://127.0.0.1:8080，使用模拟硬件、模拟导航和模拟 VLA。服务器部署在另一台机器时，修改 server_url，并为两侧配置相同的独立 robot_token 或 RETAIL_ROBOT_TOKEN。可使用 --config config.local.yaml 传入配置副本。
+默认连接 http://127.0.0.1:8080，使用模拟硬件、模拟导航和模拟 VLA。
+
+在实验室工控机 192.168.50.120 上使用 config.lan.yaml。它将订单服务指向 192.168.50.227:8080，并把 OpenPI 推理地址预设为 192.168.50.227:8000。为两个进程设置相同的 RETAIL_ROBOT_TOKEN 后启动。
+
+    python main.py --config config.lan.yaml
+
+局域网配置默认以模拟模式联调。接入实机时，可复制为 config.local.yaml 并通过 --config 指定，在副本中设置硬件、模型字段和动作参数。
 
 ## 导航和人工联调
 
