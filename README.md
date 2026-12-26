@@ -1,0 +1,42 @@
+# 机器人工控机
+
+工控机执行订单状态机，负责移动协同、驻停确认、VLA 动作、机械臂保持和交付。复制本目录后可独立运行。使用 Python 3.10+。
+
+配套 Web 服务见 [retail_server](https://github.com/zzzloop/retail_server)。
+
+    python -m pip install -r requirements.txt
+    python main.py
+
+默认连接 http://127.0.0.1:8080，使用模拟硬件、模拟导航和模拟 VLA。服务器部署在另一台机器时，修改 server_url，并为两侧配置相同的独立 robot_token 或 RETAIL_ROBOT_TOKEN。可使用 --config config.local.yaml 传入配置副本。
+
+## 导航和人工联调
+
+- mock 模拟往返货架与前台。move_seconds 设置移动时间，fail_at 可指定模拟失败的站点。
+- manual 由操作员使用原有遥控器。操作员驻停后在管理员页确认到达。货架和前台各有独立确认。用 Mock 硬件走完人工流程时，可把 pick.mode 一并设为 manual 以测试抓取确认。
+- external 等待实际导航协议。取得协议后，按 navigation/base.py 实现 NavigationAdapter。navigate_to 只在真正到达后返回，get_status 提供当前状态和目标，cancel 停止本适配器控制的底盘并等待停止。配置 navigation.external_adapter 为模块:类。现有业务的站点标识为 counter、shelf_1、shelf_2、shelf_3，负责导航的一侧自行维护站点与地图之间的映射。
+- 切换导航模式时，先确认机器人空闲、底盘驻停、机械臂安全，再修改配置并重启工控机进程。暂停会停止任务推进并保持，操作员确认现场后可取消本单。
+
+## 接入已有 OpenPI 服务
+
+服务器端继续用已有的 π0.5 推理环境。只在工控机启用真实推理时，为本项目的 Python 环境安装 OpenPI 的轻量客户端及传输依赖。若实验室使用自定义 OpenPI 分支，客户端优先选用同一版本。
+
+    python -m pip install "openpi-client @ git+https://github.com/Physical-Intelligence/openpi.git#subdirectory=packages/openpi-client" "websockets>=14,<17"
+
+配置 vla.host、vla.port，以及策略实际需要的 state_dim、action_dim、action_horizon、execute_steps、control_hz。填写 vla.fields.state、prompt 和 actions，并把相机逻辑名 head、left_wrist、right_wrist 映射到训练策略使用的字段。需要嵌套图像字典时用 image_container 指定其名称。checkpoint_config 和 checkpoint_dir 用于记录服务器加载的 checkpoint，加载由现有的 OpenPI 推理进程完成。
+
+客户端沿用 OpenPI WebSocket 和 MessagePack 编码。模型坐标系、关节顺序、单位、绝对或增量动作、图像大小和 HWC 或 CHW 布局由实际训练接口决定。适配器应提交按训练输入预处理的 uint8 图像和未额外归一化的状态。控制器要按实际动作语义执行，每个执行步独立核对设备联锁。
+
+## 接入实验室硬件
+
+1. 依据 hardware/base.py 接入真实硬件，提供 RobotHardware 子类，通过 hardware.adapter 模块:类加载。feedback 返回新鲜的驻停反馈、模型状态、图像和可用关节/夹爪反馈。没有测量依据时返回未知，控制器报告未知驻停时会中止抓取或交付。
+2. 在硬件适配器实现 set_base_motion 的互斥授权和关断。None 代表禁止任何主动底盘运动，manual 和 external 只授权对应的控制来源。apply_action 必须保留设备限位、控制器 watchdog 和现有硬件急停，并在发出每步前独立判断底盘联锁。异步调用须及时返回或取消，同步 SDK 要放在适配器自己的控制线程中并保证迟到指令失效。
+3. hold 须返回真实控制器进入保持的确认，preserve_grip 为 true 时保持夹持。release_to_operator 只在前台驻停、操作员已经确认安全接收后被调用，适配器同时核对本机交付联锁。place_product 预留给以后独立验证过的放置技能。
+4. 优先用 pick.mode: manual。操作员检查商品已抓牢、机械臂已撤离且处于安全运输姿态，再确认。若能够提供可靠反馈，可配置 feedback 模式的 transport_joints、joint_tolerance、max_joint_speed 和 gripper_ranges，并由硬件提供真实 shelf_clear。反馈模式要求连续稳定样本。人工确认仍会核对驻停、可读取的撤离反馈和已配置的运输姿态。
+5. 有预览需求时，实现 camera_previews，返回 head、left_wrist、right_wrist 的缓存 JPEG，单帧不超过约 200 KB。将 camera_preview_seconds 设为 1 起步，按带宽和设备负载调整。
+6. 在底盘固定条件下验证抓取、动作失效和夹持保持后，再尝试 manual 往返。实机配置需同时设置 hardware_mode: real、vla_mode: openpi、navigation_mode: manual 或 external、real_motion_enabled: true，并提供真实适配器、模型字段及独立通信令牌。实机失败或取消后会在工控机锁定新任务。由现场操作员检查并恢复设备，之后重启工控机，适配器 ready 通过才重新接单。
+
+通信中断后会停止新动作并尝试确认底盘停稳和控制器保持。网页暂停和硬件急停用途不同，现场急停走原有控制链路。
+
+## 本地执行器验证
+
+    python -m unittest discover -s scripts -p "check_safety.py"

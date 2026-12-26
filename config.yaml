@@ -1,0 +1,61 @@
+server_url: "http://127.0.0.1:8080"
+robot_token: "local-demo-robot"
+poll_seconds: 0.25
+request_timeout_seconds: 1.0
+lease_seconds: 1.5
+
+navigation_mode: mock
+hardware_mode: mock
+vla_mode: mock
+real_motion_enabled: false
+hardware_call_timeout_seconds: 0.8
+operator_timeout_seconds: 180
+base_stop_timeout_seconds: 3
+camera_preview_seconds: 0     # 单位秒；0 关闭，接入相机后建议先用 1。
+
+navigation:
+  move_seconds: 2.0
+  fail_at: []                 # 例如 ["shelf_1"] 或 ["counter"]
+  external_adapter: null      # 取得真实协议后指定 Python 模块:类。
+  external_options: {}
+
+hardware:
+  adapter: null               # 实机适配器 Python 模块:类。
+  options: {}
+
+pick:
+  mode: mock                  # 模拟可用 mock/manual，实机使用 manual/feedback。
+  timeout_seconds: 45
+  transport_joints: null      # 由实机标定；顺序和单位见硬件适配器。
+  joint_tolerance: null
+  max_joint_speed: null
+  stable_samples: 3
+  gripper_ranges: {}          # 真实反馈字段: [真实最小值, 真实最大值]
+
+vla:
+  host: "127.0.0.1"
+  port: 8000
+  scheme: "ws"
+  api_key_env: "RETAIL_OPENPI_API_KEY"
+  checkpoint_config: null     # 部署记录：须与 OpenPI 服务实际启动配置一致。
+  checkpoint_dir: null        # 服务器上的路径，只由独立 OpenPI 服务加载。
+  state_dim: null
+  action_dim: null
+  action_horizon: null
+  execute_steps: 8
+  control_hz: 20
+  inference_timeout_seconds: 8
+  action_max_age_seconds: 1.2
+  fields:
+    state: null
+    prompt: null
+    actions: "actions"
+    image_container: null      # null 时图像字段平铺；字符串时图像放到该字典下。
+    cameras: {}               # 按微调配置填 head/left_wrist/right_wrist 到模型字段的映射。
+
+mock:
+  state_dim: 3
+  action_dim: 3
+  action_horizon: 12
+  inference_seconds: 0.25
+  complete_after_steps: 28

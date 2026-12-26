@@ -1,0 +1,48 @@
+import asyncio
+import logging
+from time import monotonic
+
+import httpx
+
+
+logger = logging.getLogger(__name__)
+
+
+class ServerClient:
+    def __init__(self, config):
+        self.config = config
+        self.deadline = 0.0
+
+    def live(self):
+        return monotonic() < self.deadline
+
+    async def run(self, engine):
+        url = self.config["server_url"].rstrip("/") + "/api/robot/sync"
+        headers = {"X-Robot-Token": self.config["robot_token"]}
+        async with httpx.AsyncClient(headers=headers, trust_env=False) as client:
+            failed = False
+            while True:
+                started = monotonic()
+                try:
+                    response = await asyncio.wait_for(
+                        client.post(url, json=engine.packet()),
+                        timeout=self.config["request_timeout_seconds"],
+                    )
+                    response.raise_for_status()
+                    reply = response.json()
+                    if reply["accepted"]:
+                        self.deadline = started + self.config["lease_seconds"]
+                    else:
+                        self.deadline = 0.0
+                    engine.receive(reply)
+                except (httpx.HTTPError, asyncio.TimeoutError, ValueError, KeyError) as exc:
+                    self.deadline = 0.0
+                    engine.connection_failed()
+                    if not failed:
+                        logger.warning("零售服务器通信中断：%s", exc)
+                    failed = True
+                else:
+                    if failed:
+                        logger.info("零售服务器通信已恢复")
+                    failed = False
+                await asyncio.sleep(self.config["poll_seconds"])
