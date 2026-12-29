@@ -65,7 +65,8 @@ def monitor(buffer, config, infer_once=None, order_mode=False, orders=None):
     mode = orders.navigation_mode if orders else "mock"
     packet = {"worker_id": uuid.uuid4().hex, "protocol_version": 2,
               "navigation_mode": mode, "simulation": not orders, "available": False}
-    label = "BPX 实机" if mode == "bpx_pick" else "BPX 只读"
+    real_pick = mode in {"bpx_pick", "bpx_delivery"}
+    label = "BPX 实机" if real_pick else "BPX 只读"
     progress = {"text": "等待推理" if infer_once else "相机预览"}
 
     def verify():
@@ -110,7 +111,7 @@ def monitor(buffer, config, infer_once=None, order_mode=False, orders=None):
                     orders.fail_active("零售订单同步已超时，结束本次任务")
                 available, detail = orders.status()
                 payload.update(available=available, detail=label + " · " + detail, task=orders.report)
-                if mode == "bpx_pick" and detail != last_detail and now - detail_shown_at >= 5:
+                if real_pick and detail != last_detail and now - detail_shown_at >= 5:
                     print(f"{label} · {detail}", flush=True)
                     last_detail, detail_shown_at = detail, now
             try:
@@ -136,7 +137,7 @@ def monitor(buffer, config, infer_once=None, order_mode=False, orders=None):
                         preview_worker.start()
                     print(f"{label}已连入 {endpoint}，在零售管理页查看", flush=True)
                 online = True
-            time.sleep(min(0.25, config["poll_seconds"]) if mode == "bpx_pick" else 0.35)
+            time.sleep(min(0.25, config["poll_seconds"]) if real_pick else 0.35)
     finally:
         preview_shutdown.set()
         if orders:

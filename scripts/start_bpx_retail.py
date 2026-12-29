@@ -186,6 +186,7 @@ class Startup:
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--base-secured", action="store_true", help="现场已固定并隔离底盘驱动")
+    parser.add_argument("--manual-delivery", action="store_true", help="分段调试，手动推行并在货架和前台停稳后确认")
     parser.add_argument("--waist-secured", action="store_true", help="Eyou 未上电且腰部已固定在 BPX 配置姿态")
     parser.add_argument("--ros-root", type=Path, help="机器人 ROS 工作区的上级目录，默认为操作员的 ~/ROS")
     parser.add_argument("--config", type=Path, default=ROOT / "config.lan.yaml")
@@ -212,6 +213,8 @@ def main():
                      "--command-topic", RETAIL_COMMAND_TOPIC]
         if args.waist_secured:
             execution.append("--waist-secured")
+        if args.manual_delivery:
+            execution.append("--manual-delivery")
         if args.policy_config:
             execution += ["--policy-config", str(args.policy_config.resolve())]
         stack = Startup(operator)

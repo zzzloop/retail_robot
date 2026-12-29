@@ -1,10 +1,11 @@
-"""Drive one confirmed stationary retail order through the existing BPX ROS1 bridge."""
+"""Run confirmed retail arm stages through the existing BPX ROS1 bridge."""
 
 import argparse
 import os
 import sys
 import threading
 import time
+from collections import deque
 from pathlib import Path
 
 
@@ -15,6 +16,7 @@ sys.path.insert(0, str(ROOT))
 from bpx_monitor import monitor
 from bpx_orders import InferenceOrders, TERMINAL, timestamp
 from check_bpx import ARM_MOTORS, require_ros_master
+from vla.client import PLACE_PROMPTS
 
 
 ARM_LABELS = {"left": "左臂", "right": "右臂"}
@@ -31,6 +33,11 @@ WATCHDOG_AGE = 1.0
 FEETECH_VALID_TOPIC = "/feetech_feedback_valid_mask"
 FEETECH_COMPLETE_MASK = (1 << 10) - 1
 RETAIL_COMMAND_TOPIC = "/retail_bpx/arm_commands"
+GRASP_STABLE_SECONDS = 1.5
+GRASP_SETTLE_TOLERANCE = 0.035
+GRASP_MIN_CLOSE = 0.10
+GRASP_MIN_ARM_TRAVEL = 0.08
+GRASP_MIN_SAMPLES = 8
 
 
 def make_bridge(stock):
@@ -187,6 +194,11 @@ def make_bridge(stock):
             feetech_reason = self._feetech_reason(now)
             if waist_reason or feetech_reason:
                 return "，".join(filter(None, (waist_reason, feetech_reason)))
+            if self.trial is not None and self.trial["carrying"]:
+                if any(now - self.feedback_times.get(key, -float("inf")) > self.sensor_timeout_sec
+                       for key in ("damiao", "feetech")):
+                    return "持物期间关节反馈超时"
+                return ""
             report = self._sensor_report_locked(now)
             if not report["ready"]:
                 keys = report["missing"] + report["stale"]
@@ -224,6 +236,9 @@ def make_bridge(stock):
                 self.trial = {"id": order["task_id"], "prompt": order["prompt"], "permit": permit,
                               "motors": motors, "policy_metadata": policy_metadata,
                               "waist": measured[:3].copy(), "last": None, "sent": 0, "active": False,
+                              "carrying": False, "placing": False, "place_sent": 0,
+                              "detect_grasp": bool(order.get("place_prompt")), "grasp_samples": deque(),
+                              "last_grasp_sample": None, "grasp_ready": False,
                               "hold_since": None, "hold_target": None,
                               "waist_measured": "eyou" in self.feedback_times,
                               "inference_baseline": self.inference_count}
@@ -256,21 +271,93 @@ def make_bridge(stock):
                         else:
                             self.trial["active"] = True
                             self.trial["hold_since"] = now
+                            self.trial["grasp_origin"] = measured[self.trial["motors"]]
+                            self.trial["widest_grip"] = float(self.trial["grasp_origin"][-1])
                 return self._snapshot()
+
+        def hold_grasp(self):
+            with self.lock:
+                now = time.monotonic()
+                self._enforce(now)
+                trial = self.trial
+                if trial is not None and trial["sent"] and not trial["carrying"] and not trial["placing"]:
+                    trial["hold_target"] = self._hold_target(trial, now)
+                    trial["last"] = trial["hold_target"]
+                    trial["carrying"] = True
+                    trial["hold_since"] = None
+                    super()._disable_locked("retail grasp hold", fault=False)
+                    self._publish_carry_hold()
+                return self._snapshot()
+
+        def begin_place(self, prompt):
+            with self.lock:
+                now = time.monotonic()
+                self._enforce(now)
+                trial = self.trial
+                if trial is not None and trial["carrying"] and self.inference_started_at is None:
+                    if not self._sensor_report_locked(now)["ready"]:
+                        return self._snapshot()
+                    self.prompt = prompt
+                    result = super().set_enabled(True)
+                    if not result["ok"]:
+                        self._finish_locked(result.get("error") or "BPX 拒绝启动放置策略")
+                    else:
+                        trial.update(carrying=False, placing=True, hold_since=now,
+                                     place_inference_baseline=self.inference_count)
+                return self._snapshot()
+
+        def _publish_carry_hold(self):
+            try:
+                super()._publish_command(self.trial["hold_target"])
+            except Exception as exc:
+                self._finish_locked(f"BPX 持物保持发布失败：{exc}")
+
+        def _observe_grasp(self, trial, measured, target, now):
+            if not trial["detect_grasp"] or trial["placing"]:
+                return
+            motors = trial["motors"]
+            sample = (self.feedback_times["damiao"], self.feedback_times["feetech"],
+                      self.feetech_samples_at[motors[-1] - 11])
+            if trial["last_grasp_sample"] is not None and any(
+                    t <= previous for t, previous in zip(sample, trial["last_grasp_sample"])):
+                return
+            trial["last_grasp_sample"] = sample
+            joints = measured[motors]
+            wanted = target[motors]
+            trial["widest_grip"] = max(trial["widest_grip"], float(joints[-1]))
+            closed = trial["widest_grip"] - max(joints[-1], wanted[-1]) >= GRASP_MIN_CLOSE
+            moved = np.max(np.abs(joints[:-1] - trial["grasp_origin"][:-1])) >= GRASP_MIN_ARM_TRAVEL
+            tracking = np.max(np.abs(wanted[:-1] - joints[:-1])) <= 2 * GRASP_SETTLE_TOLERANCE
+            samples = trial["grasp_samples"]
+            if not (closed and moved and tracking):
+                samples.clear()
+                return
+            samples.append((now, np.concatenate((joints, wanted))))
+            while len(samples) > 1 and now - samples[1][0] >= GRASP_STABLE_SECONDS:
+                samples.popleft()
+            if (len(samples) >= GRASP_MIN_SAMPLES and now - samples[0][0] >= GRASP_STABLE_SECONDS
+                    and np.ptp(np.stack([sample[1] for sample in samples]), axis=0).max() <= GRASP_SETTLE_TOLERANCE):
+                trial["grasp_ready"] = True
 
         def _snapshot(self):
             if self.trial is None:
                 return self.outcome.copy()
             trial = self.trial
-            return {"stage": "pick" if trial["active"] else "pose", "sent": trial["sent"],
+            stage = "carry" if trial["carrying"] else "place" if trial["placing"] else "pick" if trial["active"] else "pose"
+            return {"stage": stage, "sent": trial["sent"], "grasp_ready": trial["grasp_ready"],
+                    "place_sent": trial["place_sent"], "place_inferences": self._place_inferences(trial),
                     "inferences": self.inference_count - trial["inference_baseline"],
                     "inference_ms": self.last_inference_ms, "holding": trial["hold_since"] is not None}
+
+        def _place_inferences(self, trial):
+            return self.inference_count - trial["place_inference_baseline"] if trial["placing"] else 0
 
         def stop(self, reason, success=False, *, fault=False):
             with self.lock:
                 self._enforce(time.monotonic())
                 if self.trial is not None:
-                    self._finish_locked(reason, success and self.trial["sent"] > 0, fault=fault)
+                    sent = self.trial["place_sent"] if self.trial["placing"] else self.trial["sent"]
+                    self._finish_locked(reason, success and sent > 0, fault=fault)
                 return self._snapshot()
 
         def _enforce(self, now):
@@ -290,6 +377,8 @@ def make_bridge(stock):
             while not self.shutdown_event.wait(0.02):
                 with self.lock:
                     self._enforce(time.monotonic())
+                    if self.trial is not None and self.trial["carrying"]:
+                        self._publish_carry_hold()
 
         def _suspend_policy_locked(self, reason):
             if self.trial is not None:
@@ -306,6 +395,7 @@ def make_bridge(stock):
             super()._disable_locked(reason, fault=fault and not success)
             self.outcome = {"stage": "stopped", "reason": reason, "success": False, "sent": trial["sent"],
                             "inferences": self.inference_count - trial["inference_baseline"], "hold_sent": False,
+                            "place_sent": trial["place_sent"], "place_inferences": self._place_inferences(trial),
                             "inference_ms": self.last_inference_ms}
             last = trial["last"]
             now = time.monotonic()
@@ -353,6 +443,7 @@ def make_bridge(stock):
                             or self.last_observation_to_action_ms > MAX_ACTION_AGE * 1000):
                         super()._suspend_policy_locked(STALE_CHUNK_REASON)
                 if self.transient_hold_reason or self.active_chunk is None:
+                    trial["grasp_samples"].clear()
                     if trial["hold_since"] is None:
                         trial["hold_since"] = now
                     trial["hold_target"] = self._hold_target(trial, now)
@@ -382,7 +473,13 @@ def make_bridge(stock):
             if trial["active"]:
                 trial["hold_since"] = None
                 trial["hold_target"] = None
-                trial["sent"] += 1
+                if trial["placing"]:
+                    trial["place_sent"] += 1
+                else:
+                    trial["sent"] += 1
+                    self._observe_grasp(trial, measured, target, now)
+                    if trial["grasp_ready"]:
+                        self.hold_grasp()
 
     return RetailBridge
 
@@ -480,6 +577,131 @@ class PickOrders(InferenceOrders):
                 return
 
 
+class DeliveryOrders(PickOrders):
+    navigation_mode = "bpx_delivery"
+    waiting_message = "等待管理员接单"
+    start_phase = "BPX_WAIT_SHELF"
+    start_message = "已接单，请手动移到货架并停稳"
+
+    def __init__(self, bridge, timeout, action_timeout):
+        super().__init__(bridge, timeout)
+        self.action_timeout = action_timeout
+
+    def validate_order(self, order):
+        super().validate_order(order)
+        if order.get("place_prompt") != PLACE_PROMPTS[order["arm"]]:
+            raise ValueError("订单放置指令与执行臂不匹配")
+
+    def confirmation_text(self, order):
+        return f"接单后请手动移至货架。执行臂为{ARM_LABELS[order['arm']]}。"
+
+    def _update_metrics(self, state):
+        super()._update_metrics(state)
+        if state.get("place_inferences"):
+            self.report["place_prompt_sent"] = self.order["place_prompt"]
+        commands = state.get("place_sent") or 0
+        if commands != self.report.get("place_commands", 0):
+            self.report.update(place_commands=commands, sequence=self.report["sequence"] + 1)
+
+    def advance(self, controls, permit):
+        phase = self.report["phase"]
+        control = next((control for control in controls if self._match(control)), None)
+        if phase == "BPX_WAIT_SHELF":
+            if not self.report.get("wait"):
+                self.report["target"] = "shelf"
+                self._gate("confirm_bpx_shelf", "请在货架旁停稳底盘并固定。确认后双臂回位，再开始单臂抓取。", "shelf")
+                self.deadline = time.monotonic() + self.operator_timeout
+                self._phase(phase, "请手动移到货架，停稳后确认")
+            elif time.monotonic() >= self.deadline:
+                self.fail_active("等待手动到达货架超时")
+            elif control:
+                self._ack(control)
+                self.report["wait"] = None
+                self._phase("BPX_START_POSE", "已确认货架到位，准备双臂回位")
+            return
+
+        try:
+            if not self.started:
+                state = self.bridge.begin(self.order, permit)
+                self.started = True
+            else:
+                state = self.bridge.update(self.order["task_id"], permit)
+            if state["stage"] == "stopped":
+                self._update_metrics(state)
+                self.fail_active(state.get("reason") or "BPX 已结束控制")
+                return
+            if phase == "VLA_PICK" and control:
+                self._ack(control)
+                state = self.bridge.hold_grasp()
+                self.report["wait"] = None
+                self.report["pick_verification"] = "manual"
+            if phase == "VLA_PLACE" and state["stage"] == "carry":
+                state = self.bridge.begin_place(self.order["place_prompt"])
+        except (RuntimeError, ValueError) as exc:
+            self.fail_active(f"BPX 实机控制中止：{exc}")
+            return
+
+        self._update_metrics(state)
+        if state["stage"] == "stopped":
+            self.fail_active(state.get("reason") or "BPX 已结束控制")
+        elif state["stage"] == "carry" and phase == "VLA_PICK":
+            verification = self.report.get("pick_verification") or "stable_feedback"
+            message = ("检测到夹爪收拢且执行臂稳定" if verification == "stable_feedback" else "管理员确认已抓稳")
+            self.report.update(grasp_held=True, pick_verification=verification, pick_ended_at=timestamp(), target="counter")
+            self.deadline = time.monotonic() + self.operator_timeout
+            self._gate("confirm_bpx_counter", "请现场核对物品夹稳，手动返回前台并固定底盘，然后确认开始放置。", "counter")
+            self._phase("BPX_WAIT_COUNTER", f"{message}，策略已停并保持，请核对实物后手动返回前台")
+        elif phase == "BPX_WAIT_COUNTER":
+            if time.monotonic() >= self.deadline:
+                self.fail_active("等待手动返回前台超时")
+            elif control:
+                self._ack(control)
+                self.report["wait"] = None
+                self.deadline = time.monotonic() + self.action_timeout
+                self._phase("VLA_PLACE", "已确认前台到位，保持持物姿态并准备放置策略")
+        elif state["stage"] == "pick":
+            self._update_pick_phase(state, phase)
+        elif phase == "VLA_PLACE":
+            self._update_place_phase(state, control)
+
+    def _update_pick_phase(self, state, phase):
+        if phase == "BPX_START_POSE":
+            self.report["pick_started_at"] = timestamp()
+            self.deadline = time.monotonic() + self.action_timeout
+            self._phase("VLA_PICK", f"双臂已回位，正在执行{ARM_LABELS[self.order['arm']]}抓取")
+        if time.monotonic() >= self.deadline:
+            self.fail_active("未检测到抓取稳定，抓取策略已停止")
+            return
+        if state["sent"] and not self.report.get("wait"):
+            self._gate("confirm_pick", "可以人工确认已抓稳，截断策略并保持持物。", "shelf")
+            self.report["sequence"] += 1
+        message = "保持当前姿态，等待新的 π0.5 抓取动作" if state["holding"] else f"正在执行{ARM_LABELS[self.order['arm']]}抓取"
+        if self.report["message"] != message:
+            self._phase("VLA_PICK", message)
+
+    def _update_place_phase(self, state, control):
+        if control and state["place_sent"]:
+            self._ack(control)
+            stopped = self.bridge.stop("管理员确认物品已放稳", success=True)
+            self._update_metrics(stopped)
+            if stopped.get("success") and stopped.get("hold_sent"):
+                self.report["wait"] = None
+                self._phase("DONE", "已确认物品放稳，放置策略已停止")
+            else:
+                self.fail_active(stopped.get("reason") or "放置结束时未能发布保持命令")
+            return
+        if time.monotonic() >= self.deadline:
+            self.fail_active("等待执行或确认放置超时")
+            return
+        if state["place_sent"] and not self.report.get("wait"):
+            self._gate("confirm_bpx_place", "请观察物品已经稳定放在桌面上，再确认结束订单。", "counter")
+            self.report["sequence"] += 1
+        if state["stage"] == "place":
+            message = "保持当前姿态，等待新的 π0.5 放置动作" if state["holding"] else f"正在执行{ARM_LABELS[self.order['arm']]}放置"
+            if self.report["message"] != message:
+                self._phase("VLA_PLACE", message)
+
+
 def main():
     import yaml
 
@@ -490,11 +712,14 @@ def main():
     parser.add_argument("--config", type=Path, default=ROOT / "config.lan.yaml")
     parser.add_argument("--command-topic", choices=(RETAIL_COMMAND_TOPIC,))
     parser.add_argument("--base-secured", action="store_true", help="现场已固定底盘并隔离其驱动")
+    parser.add_argument("--manual-delivery", action="store_true", help="分段调试，手动推行并在货架和前台停稳后确认")
     parser.add_argument("--waist-secured", action="store_true", help="Eyou 未上电且腰部已机械固定在现有 BPX 配置姿态")
     parser.add_argument("--check", action="store_true", help="检查依赖和配置，随后退出")
     args = parser.parse_args()
     if not args.check and not args.base_secured:
         parser.error("实机启动需要现场确认并指定 --base-secured")
+    if args.manual_delivery and args.command_topic != RETAIL_COMMAND_TOPIC:
+        parser.error("分段实机调试请用 start_bpx_retail.py 启动，使用隔离的电机命令话题")
     try:
         import cv2  # Verify the operator's installed preview dependency before startup.
 
@@ -511,6 +736,10 @@ def main():
         if args.command_topic:
             config["topics"]["command"] = args.command_topic
         retail = yaml.safe_load(args.config.resolve().read_text(encoding="utf-8"))
+        if args.manual_delivery:
+            action_timeout = float(retail["pick"]["timeout_seconds"])
+            if not stock.np.isfinite(action_timeout) or action_timeout <= 0:
+                raise ValueError("pick.timeout_seconds 必须为正数")
         if (stock.bpx_mapping.HARDWARE_DIM, stock.bpx_mapping.MODEL_DIM, config["action_horizon"]) != (21, 23, 30):
             raise ValueError("此模式需要一代 BPX 的 21 电机与 30×23 策略映射")
         for arm, indices in ARM_MOTORS.items():
@@ -530,7 +759,11 @@ def main():
         if any(bridge_nodes.intersection(nodes) for _, nodes in publishers + subscribers + services):
             raise RuntimeError("ROS 中已有 BPX 策略桥，请先结束该进程后再启动")
         bridge = make_bridge(stock)(config, args.waist_secured)
-        monitor(bridge, retail, orders=PickOrders(bridge, retail["operator_timeout_seconds"]))
+        if args.manual_delivery:
+            orders = DeliveryOrders(bridge, retail["operator_timeout_seconds"], action_timeout)
+        else:
+            orders = PickOrders(bridge, retail["operator_timeout_seconds"])
+        monitor(bridge, retail, orders=orders)
     except (OSError, TypeError, ValueError, RuntimeError, KeyError, ImportError) as exc:
         parser.exit(1, f"BPX 实机订单进程未启动：{exc}\n")
 

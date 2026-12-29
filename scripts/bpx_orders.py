@@ -79,8 +79,8 @@ class InferenceOrders:
             raise ValueError("订单模式与当前 BPX 工控机配置不一致")
         validate_prompt(order["product_id"], order["arm"], order["prompt"])
 
-    def _gate(self, command, label):
-        self.report["wait"] = {"command": command, "station_id": "fixed", "gate_id": uuid4().hex, "label": label}
+    def _gate(self, command, label, station_id="fixed"):
+        self.report["wait"] = {"command": command, "station_id": station_id, "gate_id": uuid4().hex, "label": label}
 
     def _match(self, control):
         gate = self.report.get("wait")
