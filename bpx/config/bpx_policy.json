@@ -1,0 +1,28 @@
+{
+  "server_host": "192.168.50.227",
+  "server_port": 23789,
+  "prompt": "Place all the colored blocks on the table into the bucket.",
+  "publish_commands": false,
+  "require_eyou_feedback": false,
+  "frozen_waist_position": [0.0, 0.0, 0.0],
+  "control_rate_hz": 30.0,
+  "replan_interval_steps": 5,
+  "handoff_blend_steps": 5,
+  "action_horizon": 30,
+  "sensor_timeout_sec": 0.5,
+  "max_image_skew_sec": 0.2,
+  "max_feedback_skew_sec": 0.2,
+  "connect_timeout_sec": 3.0,
+  "inference_timeout_sec": 8.0,
+  "reconnect_interval_sec": 2.0,
+  "start_pose_file": "start_pose.json",
+  "topics": {
+    "left_eye": "/data/left_eye_image",
+    "left_wrist": "/data/left_wrist_image",
+    "right_wrist": "/data/right_wrist_image",
+    "feedback_eyou": "/feedback_eyou_joint_states",
+    "feedback_damiao": "/feedback_damiao_joint_states",
+    "feedback_feetech": "/feedback_feetech_joint_states",
+    "command": "/command_joint_states"
+  }
+}

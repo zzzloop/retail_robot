@@ -134,7 +134,8 @@ def require_ros_master():
 def read_bridge_status():
     if not hasattr(os, "getuid") or not hasattr(socket, "AF_UNIX"):
         raise RuntimeError("请在运行原 BPX 控制桥的 Linux 工控机执行 --bridge-status")
-    path = f"/tmp/openpi-bpx-control-{os.getuid()}.sock"
+    retail_path = Path(f"/tmp/retail-bpx-control-{os.getuid()}.sock")
+    path = str(retail_path) if retail_path.is_socket() else f"/tmp/openpi-bpx-control-{os.getuid()}.sock"
     try:
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
             client.settimeout(2.0)
@@ -215,7 +216,7 @@ def check(args):
     path = bridge / "config" / "bpx_policy.json"
     if not path.is_file():
         raise FileNotFoundError("找不到 BPX 运行配置，请核对 --bridge-dir 和 " + str(path))
-    sys.path.insert(0, str(bridge / "scripts"))
+    sys.path.insert(0, str(bridge / "scripts" if (bridge / "scripts").is_dir() else bridge))
     import bpx_mapping
     from ros_image import image_message_to_rgb
 
@@ -270,7 +271,7 @@ def check(args):
 
 def main():
     parser = argparse.ArgumentParser(description="BPX ROS1 只读观测和单次推理检查")
-    parser.add_argument("--bridge-dir", type=Path, default=Path.home() / "ROS" / "openpi_bpx_ros1")
+    parser.add_argument("--bridge-dir", type=Path, default=ROOT / "bpx")
     parser.add_argument("--config", type=Path, default=ROOT / "config.lan.yaml")
     parser.add_argument("--timeout", type=float, default=10.0)
     parser.add_argument("--infer", choices=tuple(PROMPTS))

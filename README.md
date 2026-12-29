@@ -44,7 +44,7 @@
     rostopic list
     /usr/bin/python3 scripts/check_bpx.py
 
-脚本默认读取 ~/ROS/openpi_bpx_ros1/config/bpx_policy.json，复用这套桥的图像解码器和关节映射。安装路径不同时用 --bridge-dir 指定。输出三路图像形状、23 维 qpos、夹爪反馈和腰部来源。腰部缺反馈时，只有既有桥允许使用配置姿态才会标记为 configured_frozen_position。对齐检查使用本机消息到达时间。
+脚本默认读取本项目的 `bpx/config/bpx_policy.json`，复用项目内的 BPX 图像解码器和关节映射。需要读取旧部署配置时可用 `--bridge-dir ~/ROS/openpi_bpx_ros1`。输出三路图像形状、23 维 qpos、夹爪反馈和腰部来源。腰部缺反馈时，只有配置允许使用固定姿态才会标记为 `configured_frozen_position`。对齐检查使用本机消息到达时间。
 
 服务器管理员页启动 π0.5 并显示就绪后，可以用同一套传感器做一次真实推理。默认读取 config.lan.yaml 中的推理地址 192.168.50.227:23789，使用本地副本时请同步更新 vla.port。切换模型期间暂停独立推理检查及其他 BPX 控制台的策略执行。
 
@@ -73,14 +73,17 @@
 
 ### 固定台架实机抓取
 
-在实验室现场固定底盘并隔离底盘驱动，清空机械臂活动范围，确认硬件急停可用。此模式要求 ROS 图不存在 `/cmd_vel` 发布者。原控制台继续负责启动电机和相机。准备切换时，先确保原策略停用，再仅停止原控制台的 **OpenPI 策略控制桥**任务，保留电机和相机，结束正在运行的零售只读监看或模拟订单进程。
+在实验室现场固定底盘并隔离底盘驱动，清空机械臂活动范围，确认硬件急停可用。若原控制台显示「全部任务已停止」、运行数为 0，保持其待机即可。结束原先运行的零售只读监看或模拟订单进程。在工控机项目目录运行独立启动入口。
 
-原 `~/ROS/openpi_bpx_ros1/config/bpx_policy.json` 使用已验收的实机配置，`publish_commands` 为 `true`，OpenPI 地址为 `192.168.50.227:23789`。保留现场验证过的 `start_pose.json`。Eyou 腰部使用新鲜反馈保持。只有在 Eyou 一直未上电、腰部已机械固定且原配置的固定姿态符合现场时，才加 `--waist-secured`。在工控机项目目录执行：
+    sudo /usr/bin/python3 scripts/start_bpx_retail.py --base-secured
 
-    source ~/ROS/humanoid_control_ws/devel/setup.bash
-    /usr/bin/python3 scripts/bpx_execution.py --base-secured
+该命令使用现有的 `~/ROS/humanoid_control_ws` 和 `~/ROS/tele_ws` 下的 ROS 驱动和相机包。它检查旧驱动和 `/cmd_vel` 的占用，再启动 ROS master、三路相机、达妙 CAN、小臂与大臂驱动，最后启动本项目的策略桥。只配置已识别的达妙 CAN 接口。系统提示 sudo 时用工控机本地账号认证。现场普通用户的系统 Python 继续使用已经用于只读推理的 PyYAML、NumPy、OpenCV、MessagePack 和 websockets 环境。
+
+项目自带 `bpx/config/start_pose.json` 和策略配置，保留原工程的映射、姿态数据、限位和回位实现。现场已验收的配置若有变化，可复制到零售项目中并通过 `--policy-config` 指定，配置内的相对起始姿态路径以该副本所在目录为准，且实机副本须允许 `publish_commands`。Eyou 使用有效反馈保持。只有 Eyou 未上电、腰部已机械固定且固定姿态符合现场时，才加 `--waist-secured`。`--check` 可只做依赖、配置与占用检查。
 
 在零售管理员页启动 `pi05_bpx_cf_ours/bpx_quad_diff_fm_bs4_v004/49999`。顾客页点选蓝色薯片后，管理员点「确认回位并开始实机抓取」。原 BPX 节点负责限速回位。双臂实测到位后，模型目标只更新左臂与左夹爪，其余关节保持回位结束时的目标，腰部固定在回位前的姿态。页面显示策略命令计数。抓稳时点「确认抓稳并停止策略」，只观察到动作时可点「取消订单」结束测试。策略最长运行 20 秒；订单通信或传感器失效会中止，保持目标在控制权仍有效时发布。该测试只运行一个已启动的订单，现场复核设备状态后再重启实机进程复测。
+
+整套启动终端的 Ctrl+C 会依次停止策略桥、驱动及相机。先结束订单，再现场支撑机械臂后退出整套进程。软件取消订单时驱动保持运行。
 
 ## 一代 TRACER 底盘独立检查
 

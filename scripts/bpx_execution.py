@@ -1,6 +1,7 @@
 """Drive one confirmed stationary retail order through the existing BPX ROS1 bridge."""
 
 import argparse
+import os
 import sys
 import threading
 import time
@@ -8,6 +9,7 @@ from pathlib import Path
 
 
 ROOT = Path(__file__).resolve().parents[1]
+BUNDLED_BPX = ROOT / "bpx"
 sys.path.insert(0, str(ROOT))
 
 from bpx_monitor import monitor
@@ -33,6 +35,7 @@ def make_bridge(stock):
     class RetailBridge(stock.BpxPolicyBridge):
         def __init__(self, config, waist_secured=False):
             self.waist_secured = waist_secured
+            self.owner_pid = int(os.getenv("RETAIL_BPX_OWNER_PID", "0"))
             self.graph_at = 0.0
             self.trial = None
             self.used = False
@@ -96,6 +99,8 @@ def make_bridge(stock):
                 return self.command_conflicts.copy()
 
         def _guard_reason(self, now):
+            if self.owner_pid and os.getppid() != self.owner_pid:
+                return "零售硬件启动进程已退出"
             if self.publisher_check_error or self.command_conflicts or now - self.graph_at >= WATCHDOG_AGE:
                 return "ROS 电机命令独占检查未通过或底盘发布者存在"
             if self.command_publisher.get_num_connections() < 2:
@@ -371,18 +376,30 @@ def main():
     import yaml
 
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--bridge-dir", type=Path, default=Path.home() / "ROS" / "openpi_bpx_ros1")
+    sources = parser.add_mutually_exclusive_group()
+    sources.add_argument("--policy-config", type=Path, help="零售项目中的现场 BPX 配置副本")
+    sources.add_argument("--bridge-dir", type=Path, help="兼容旧用法，仅从指定目录读取已验收的配置")
     parser.add_argument("--config", type=Path, default=ROOT / "config.lan.yaml")
-    parser.add_argument("--base-secured", action="store_true", required=True, help="现场已固定底盘并隔离其驱动")
+    parser.add_argument("--base-secured", action="store_true", help="现场已固定底盘并隔离其驱动")
     parser.add_argument("--waist-secured", action="store_true", help="Eyou 未上电且腰部已机械固定在现有 BPX 配置姿态")
+    parser.add_argument("--check", action="store_true", help="检查依赖和配置，随后退出")
     args = parser.parse_args()
+    if not args.check and not args.base_secured:
+        parser.error("实机启动需要现场确认并指定 --base-secured")
     try:
-        require_ros_master()
-        sys.path.insert(0, str(args.bridge_dir.resolve() / "scripts"))
+        import cv2  # Verify the operator's installed preview dependency before startup.
+
+        sys.path.insert(0, str(BUNDLED_BPX))
         import bpx_policy_bridge as stock
 
-        config = stock.load_config(args.bridge_dir.resolve() / "config" / "bpx_policy.json")
-        retail = yaml.safe_load(args.config.read_text(encoding="utf-8"))
+        config_path = args.policy_config or BUNDLED_BPX / "config" / "bpx_policy.json"
+        if args.bridge_dir:
+            config_path = args.bridge_dir / "config" / "bpx_policy.json"
+        config = stock.load_config(config_path.resolve())
+        if not args.policy_config and not args.bridge_dir:
+            config["publish_commands"] = True
+        config.pop("control_socket", None)
+        retail = yaml.safe_load(args.config.resolve().read_text(encoding="utf-8"))
         if (stock.bpx_mapping.HARDWARE_DIM, stock.bpx_mapping.MODEL_DIM, config["action_horizon"]) != (21, 23, 30):
             raise ValueError("此模式需要一代 BPX 的 21 电机与 30×23 策略映射")
         if [stock.bpx_mapping.COMMAND_NAMES[i] for i in LEFT] != [
@@ -392,11 +409,16 @@ def main():
         if not config["publish_commands"]:
             raise ValueError("原 BPX 配置为 DRY-RUN，请核对现场已验收的实机配置")
         if (config["server_host"], config["server_port"]) != (retail["vla"]["host"], retail["vla"]["port"]):
-            raise ValueError("原 BPX 桥和零售配置的 OpenPI 地址不同")
+            raise ValueError("BPX 桥和零售配置的 OpenPI 地址不同")
+        stock.load_start_pose(config)
+        if args.check:
+            print(f"零售 BPX 依赖、起始姿态及 OpenPI 地址检查通过 · {cv2.__version__}")
+            return
+        require_ros_master()
         publishers, subscribers, services = stock.rosgraph.Master("/retail_bpx_preflight").getSystemState()
-        node = "/openpi_bpx_policy_bridge"
-        if any(node in nodes for _, nodes in publishers + subscribers + services):
-            raise RuntimeError("请先停掉旧控制台的 OpenPI 策略控制桥任务，保留电机和相机")
+        bridge_nodes = {"/openpi_bpx_policy_bridge", "/retail_bpx_policy_bridge"}
+        if any(bridge_nodes.intersection(nodes) for _, nodes in publishers + subscribers + services):
+            raise RuntimeError("ROS 中已有 BPX 策略桥，请先结束该进程后再启动")
         bridge = make_bridge(stock)(config, args.waist_secured)
         monitor(bridge, retail, orders=PickOrders(bridge, retail["operator_timeout_seconds"]))
     except (OSError, TypeError, ValueError, RuntimeError, KeyError, ImportError) as exc:
