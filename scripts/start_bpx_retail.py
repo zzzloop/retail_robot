@@ -112,7 +112,17 @@ class Startup:
         home = Path("/root") if root else Path(self.operator.pw_dir)
         if not root and os.geteuid() == 0:
             prefix = ["setpriv", f"--reuid={self.operator.pw_uid}", f"--regid={self.operator.pw_gid}",
-                      "--init-groups", "--inh-caps=-all", "--no-new-privs", "--"]
+                      "--init-groups", "--no-new-privs"]
+            # Older Jetson builds cannot expand "all" on a newer kernel. Drop only the set bits.
+            with open("/proc/self/status", encoding="utf-8") as status:
+                inherited = next((line.split(":", 1)[1] for line in status if line.startswith("CapInh:")), None)
+            if inherited is None:
+                raise RuntimeError("无法读取启动进程的 Linux 继承权限")
+            mask = int(inherited, 16)
+            if mask:
+                removals = (f"-cap_{bit}" for bit in range(mask.bit_length()) if mask & (1 << bit))
+                prefix.append("--inh-caps=" + ",".join(removals))
+            prefix.append("--")
         env = dict(os.environ, HOME=str(home), ROS_HOME=str(home / ".ros"), ROS_MASTER_URI=MASTER,
                    PYTHONUNBUFFERED="1", RETAIL_BPX_OWNER_PID=str(os.getpid()))
         if not root:
