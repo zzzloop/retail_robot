@@ -8,8 +8,6 @@ import threading
 import time
 from pathlib import Path
 
-import yaml
-
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
@@ -64,7 +62,7 @@ class Snapshot:
         return {key: sample[1] for key, sample in fresh.items()}
 
 
-def capture(config, timeout, decode_rgb):
+def capture(config, timeout, decode_rgb, consume=None):
     import rospy
     from sensor_msgs.msg import Image, JointState
 
@@ -82,11 +80,13 @@ def capture(config, timeout, decode_rgb):
             ))
         while not rospy.is_shutdown():
             try:
-                return buffer.read()
+                samples = buffer.read()
             except RuntimeError:
                 if time.monotonic() >= deadline:
                     raise
                 time.sleep(0.03)
+            else:
+                return consume(buffer) if consume else samples
         raise RuntimeError("ROS 已关闭")
     finally:
         for subscription in subscriptions:
@@ -112,6 +112,8 @@ def check_chunk(actions, arm, waist, measured, mapping):
 
 
 def check(args):
+    import yaml
+
     # The existing Noetic installation owns its image decoder, calibration and wire codec.
     bridge = args.bridge_dir.expanduser()
     path = bridge / "config" / "bpx_policy.json"
@@ -129,7 +131,8 @@ def check(args):
         config[key] = value
     if type(config["require_eyou_feedback"]) is not bool:
         raise ValueError("请核对 require_eyou_feedback")
-    vla = yaml.safe_load(args.config.read_text(encoding="utf-8"))["vla"]
+    settings = yaml.safe_load(args.config.read_text(encoding="utf-8"))
+    vla = settings["vla"]
     client = None
     if args.infer:
         from openpi_websocket_client import OpenPiWebsocketClient
@@ -140,10 +143,10 @@ def check(args):
             raise ValueError("此检查使用一代 BPX 的 ws 客户端")
         client = OpenPiWebsocketClient(vla["host"], vla["port"], 3.0, vla["inference_timeout_seconds"])
 
-    try:
+    def inspect(read):
         if client:
             client.connect()
-        samples = capture(config, args.timeout, image_message_to_rgb)
+        samples = read()
         waist = samples["eyou"] if "eyou" in samples else config["frozen_waist_position"]
         measured = bpx_mapping.hardware_feedback_vector(waist, samples["damiao"], samples["feetech"])
         qpos = bpx_mapping.hardware_feedback_to_model_qpos(waist, samples["damiao"], samples["feetech"])
@@ -157,7 +160,17 @@ def check(args):
             result = client.infer({"images": {k: samples[k] for k in CAMERAS}, "qpos": qpos, "prompt": prompt})
             report.update(prompt=prompt, inference_ms=round((time.monotonic() - started) * 1000, 1))
             report.update(check_chunk(result["actions"], args.arm, waist, measured, bpx_mapping))
+            report["policy_endpoint"] = f"{vla['host']}:{vla['port']}"
         return report
+
+    try:
+        if args.monitor:
+            from bpx_monitor import monitor
+
+            capture(config, args.timeout, image_message_to_rgb,
+                    lambda buffer: monitor(buffer, settings, inspect if client else None))
+            return None
+        return inspect(lambda: capture(config, args.timeout, image_message_to_rgb))
     finally:
         if client:
             client.close()
@@ -170,13 +183,16 @@ def main():
     parser.add_argument("--timeout", type=float, default=10.0)
     parser.add_argument("--infer", choices=tuple(PROMPTS))
     parser.add_argument("--arm", choices=ARMS)
+    parser.add_argument("--monitor", action="store_true", help="持续向零售管理页发送预览，指定 --infer 时额外执行一次只读推理")
     args = parser.parse_args()
     if bool(args.infer) != bool(args.arm):
         parser.error("单次推理需要同时指定 --infer 商品ID 和 --arm left/right")
     if not math.isfinite(args.timeout) or args.timeout <= 0:
         parser.error("传感器等待时间须为有限正数")
     try:
-        print(json.dumps(check(args), ensure_ascii=False, indent=2))
+        report = check(args)
+        if report is not None:
+            print(json.dumps(report, ensure_ascii=False, indent=2))
     except Exception as exc:
         parser.exit(1, f"BPX 检查失败，{type(exc).__name__}: {exc}\n")
 
