@@ -155,6 +155,7 @@ def read_bridge_status():
     sensors = status.get("sensors") or {}
     report["sensors"] = {key: sensors.get(key) for key in (
         "ready", "missing", "stale", "eyou_required", "image_skew_sec", "feedback_skew_sec", "feetech_mask",
+        "waist_command_isolated",
     )}
     return report
 

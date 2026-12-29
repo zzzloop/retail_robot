@@ -69,6 +69,8 @@ def monitor(buffer, config, infer_once=None, order_mode=False, orders=None):
     last_error = None
     online = False
     last_sync = None
+    last_detail = ""
+    detail_shown_at = -float("inf")
     try:
         while not rospy.is_shutdown():
             now = time.monotonic()
@@ -78,6 +80,9 @@ def monitor(buffer, config, infer_once=None, order_mode=False, orders=None):
                     orders.fail_active("零售订单同步已超时，结束本次任务")
                 available, detail = orders.status()
                 payload.update(available=available, detail=label + " · " + detail, task=orders.report)
+                if mode == "bpx_pick" and detail != last_detail and now - detail_shown_at >= 5:
+                    print(f"{label} · {detail}", flush=True)
+                    last_detail, detail_shown_at = detail, now
             if now - last_preview >= 1.2:
                 try:
                     payload["previews"] = encode_previews(buffer.read())

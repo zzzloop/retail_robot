@@ -28,6 +28,7 @@ WATCHDOG_AGE = 1.0
 FEETECH_VALID_TOPIC = "/feetech_feedback_valid_mask"
 FEETECH_COMPLETE_MASK = (1 << 10) - 1
 FEETECH_MAX_AGE = 0.15
+RETAIL_COMMAND_TOPIC = "/retail_bpx/arm_commands"
 
 
 def make_bridge(stock):
@@ -42,8 +43,10 @@ def make_bridge(stock):
             self.waist_secured = waist_secured
             self.owner_pid = int(os.getenv("RETAIL_BPX_OWNER_PID", "0"))
             self.graph_at = 0.0
+            self.arm_only_receivers = False
+            self.eyou_publisher = False
             self.feetech_mask = None
-            self.feetech_complete_at = -float("inf")
+            self.feetech_samples_at = [-float("inf")] * 10
             self.trial = None
             self.used = False
             self.outcome = {}
@@ -57,15 +60,19 @@ def make_bridge(stock):
             now = time.monotonic()
             with self.lock:
                 self.feetech_mask = message.data & FEETECH_COMPLETE_MASK
-                if self.feetech_mask == FEETECH_COMPLETE_MASK:
-                    self.feetech_complete_at = now
+                for index in range(10):
+                    if self.feetech_mask & (1 << index):
+                        self.feetech_samples_at[index] = now
 
         def _feetech_reason(self, now):
             if self.feetech_mask is None:
                 return "等待 Feetech 有效反馈 /feetech_feedback_valid_mask"
-            if now - self.feetech_complete_at > min(FEETECH_MAX_AGE, self.sensor_timeout_sec):
-                valid = bin(self.feetech_mask).count("1")
-                return f"Feetech 完整反馈缺失或超时（最近一帧 {valid}/10 路有效）"
+            # The driver retains the last accepted position when a servo is absent from a batch.
+            max_age = min(FEETECH_MAX_AGE, self.sensor_timeout_sec)
+            stale = [str(index) for index, sample_at in enumerate(self.feetech_samples_at, 1)
+                     if now - sample_at > max_age]
+            if stale:
+                return f"Feetech 舵机有效反馈超时：ID {', '.join(stale)}"
             return ""
 
         def _sensor_report_locked(self, now=None):
@@ -76,6 +83,7 @@ def make_bridge(stock):
                 report["ready"] = False
                 report["stale"].append("feetech_valid_mask")
             report["feetech_mask"] = self.feetech_mask
+            report["waist_command_isolated"] = self.arm_only_receivers
             return report
 
         def read(self):
@@ -106,6 +114,8 @@ def make_bridge(stock):
 
         def _publisher_watchdog_loop(self):
             while not self.shutdown_event.is_set() and not stock.rospy.is_shutdown():
+                arm_only_receivers = False
+                eyou_publisher = False
                 try:
                     own = stock.rospy.get_name()
                     published, subscribed, _ = stock.rosgraph.Master(own).getSystemState()
@@ -115,16 +125,21 @@ def make_bridge(stock):
                     error = "/cmd_vel 存在发布者，请隔离底盘控制" if publishers.get("/cmd_vel") else ""
                     consumers = set(dict(subscribed).get(topic, []))
                     eyou_topic = stock.rospy.resolve_name(self.topics["feedback_eyou"])
+                    eyou_publisher = bool(publishers.get(eyou_topic))
                     if self.waist_secured and not error and (
-                            publishers.get(eyou_topic) or any(node.endswith("/eyou_motor_node") for node in consumers)):
+                            eyou_publisher or any(node.endswith("/eyou_motor_node") for node in consumers)):
                         error = "腰部机械固定模式检测到 Eyou 驱动，需现场确认腰部隔离"
-                    for key in ("feedback_damiao", "feedback_feetech"):
-                        nodes = set(publishers.get(stock.rospy.resolve_name(self.topics[key]), []))
+                    driver_groups = [set(publishers.get(stock.rospy.resolve_name(self.topics[key]), []))
+                                     for key in ("feedback_damiao", "feedback_feetech")]
+                    for key, nodes in zip(("Damiao", "Feetech"), driver_groups):
                         if not error and (len(nodes) != 1 or not nodes <= consumers):
                             error = f"{key} 的驱动未同时发布反馈并订阅电机命令"
+                    expected = driver_groups[0] | driver_groups[1]
+                    arm_only_receivers = len(expected) == 2 and consumers == expected
+                    if not error and topic == RETAIL_COMMAND_TOPIC and not arm_only_receivers:
+                        error = "零售动作专用话题必须只连接达妙与飞特驱动"
                     mask_nodes = set(publishers.get(FEETECH_VALID_TOPIC, []))
-                    feetech_nodes = set(publishers.get(stock.rospy.resolve_name(self.topics["feedback_feetech"]), []))
-                    if not error and mask_nodes and mask_nodes != feetech_nodes:
+                    if not error and mask_nodes and mask_nodes != driver_groups[1]:
                         error = "Feetech 有效反馈掩码与关节反馈来自不同的 ROS 节点"
                     checked_at = time.monotonic()
                 except Exception as exc:
@@ -133,6 +148,8 @@ def make_bridge(stock):
                     self.command_conflicts = conflicts
                     self.publisher_check_error = error
                     self.graph_at = checked_at
+                    self.arm_only_receivers = arm_only_receivers
+                    self.eyou_publisher = eyou_publisher
                 self.shutdown_event.wait(0.25)
 
         def _query_command_conflicts(self):
@@ -148,16 +165,20 @@ def make_bridge(stock):
                 return self.publisher_check_error
             if self.command_conflicts or now - self.graph_at >= WATCHDOG_AGE:
                 return "ROS 电机命令独占检查未通过或底盘发布者存在"
-            if self.command_publisher.get_num_connections() < 2:
+            connections = self.command_publisher.get_num_connections()
+            if connections < 2:
                 return "Damiao / Feetech 电机订阅未就绪"
+            if self.topics["command"] == RETAIL_COMMAND_TOPIC and connections != 2:
+                return "零售动作专用话题出现额外连接"
             if not self.network_connected or not self.client.connected:
                 return "OpenPI 连接中断"
             eyou_time = self.feedback_times.get("eyou")
             waist_reason = ""
             if eyou_time is not None and now - eyou_time > self.sensor_timeout_sec:
                 waist_reason = "Eyou 腰部反馈已过期"
-            elif eyou_time is None and not self.waist_secured:
-                waist_reason = "缺少 Eyou 腰部反馈"
+            elif eyou_time is None and (self.require_eyou_feedback or self.eyou_publisher
+                                       or not self.arm_only_receivers or connections != 2):
+                waist_reason = "腰部控制链路未隔离或配置要求实测反馈，等待 Eyou"
             elif (self.trial is not None and eyou_time is not None
                     and np.any(np.abs(self.feedback["eyou"] - self.trial["waist"]) > stock.START_POSE_TRACKING_WINDOW_RAD)):
                 waist_reason = "Eyou 腰部偏离保持姿态"
@@ -199,6 +220,7 @@ def make_bridge(stock):
                 self.used = True
                 self.trial = {"id": order["task_id"], "prompt": order["prompt"], "permit": permit,
                               "waist": measured[:3].copy(), "last": None, "sent": 0, "active": False,
+                              "waist_measured": "eyou" in self.feedback_times,
                               "inference_baseline": self.inference_count,
                               "deadline": time.monotonic() + MAX_POSE_SECONDS}
                 self.outcome = {}
@@ -269,11 +291,11 @@ def make_bridge(stock):
 
         def _suspend_policy_locked(self, reason):
             if self.trial is not None:
-                self._finish_locked(reason)
+                self._finish_locked(self._guard_reason(time.monotonic()) or reason)
 
         def _disable_locked(self, reason, fault):
             if self.trial is not None:
-                self._finish_locked(reason)
+                self._finish_locked(self._guard_reason(time.monotonic()) or reason)
                 return False
             return super()._disable_locked(reason, fault)
 
@@ -285,8 +307,12 @@ def make_bridge(stock):
                             "inference_ms": self.last_inference_ms}
             last = trial["last"]
             now = time.monotonic()
+            connections = self.command_publisher.get_num_connections()
             if (last is None or self.publisher_check_error or self.command_conflicts
-                    or now - self.graph_at >= WATCHDOG_AGE or self.command_publisher.get_num_connections() < 2):
+                    or now - self.graph_at >= WATCHDOG_AGE or connections < 2):
+                return
+            if ((self.topics["command"] == RETAIL_COMMAND_TOPIC or not trial["waist_measured"])
+                    and (connections != 2 or not self.arm_only_receivers)):
                 return
             hold = last.copy()
             if (not self._feetech_reason(now) and
@@ -432,6 +458,7 @@ def main():
     sources.add_argument("--policy-config", type=Path, help="零售项目中的现场 BPX 配置副本")
     sources.add_argument("--bridge-dir", type=Path, help="兼容旧用法，仅从指定目录读取已验收的配置")
     parser.add_argument("--config", type=Path, default=ROOT / "config.lan.yaml")
+    parser.add_argument("--command-topic", choices=(RETAIL_COMMAND_TOPIC,))
     parser.add_argument("--base-secured", action="store_true", help="现场已固定底盘并隔离其驱动")
     parser.add_argument("--waist-secured", action="store_true", help="Eyou 未上电且腰部已机械固定在现有 BPX 配置姿态")
     parser.add_argument("--check", action="store_true", help="检查依赖和配置，随后退出")
@@ -451,6 +478,8 @@ def main():
         if not args.policy_config and not args.bridge_dir:
             config["publish_commands"] = True
         config.pop("control_socket", None)
+        if args.command_topic:
+            config["topics"]["command"] = args.command_topic
         retail = yaml.safe_load(args.config.resolve().read_text(encoding="utf-8"))
         if (stock.bpx_mapping.HARDWARE_DIM, stock.bpx_mapping.MODEL_DIM, config["action_horizon"]) != (21, 23, 30):
             raise ValueError("此模式需要一代 BPX 的 21 电机与 30×23 策略映射")

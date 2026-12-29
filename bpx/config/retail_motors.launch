@@ -1,0 +1,11 @@
+<launch>
+  <arg name="feetech" />
+  <arg name="command_topic" />
+  <arg name="servo_port" default="auto" />
+
+  <remap from="/command_joint_states" to="$(arg command_topic)" />
+  <include if="$(arg feetech)" file="$(find feetech_motor)/launch/feetech_motor.launch" />
+  <include unless="$(arg feetech)" file="$(find damiao_motor)/launch/damiao_motor.launch">
+    <arg name="servo_port" value="$(arg servo_port)" />
+  </include>
+</launch>

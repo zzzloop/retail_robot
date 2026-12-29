@@ -13,6 +13,7 @@ import time
 from xmlrpc.client import Error as XmlRpcError, ServerProxy
 
 from check_bpx import MasterTransport
+from bpx_execution import RETAIL_COMMAND_TOPIC
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -20,7 +21,7 @@ SYSTEM_PYTHON = "/usr/bin/python3"
 MASTER = "http://127.0.0.1:11311/"
 CAMERAS = {"/data/left_eye_image", "/data/left_wrist_image", "/data/right_wrist_image"}
 MOTORS = {"/feedback_feetech_joint_states", "/feedback_damiao_joint_states"}
-BUSY_TOPICS = CAMERAS | MOTORS | {"/command_joint_states", "/cmd_vel"}
+BUSY_TOPICS = CAMERAS | MOTORS | {"/command_joint_states", RETAIL_COMMAND_TOPIC, "/cmd_vel"}
 BUSY_COMMANDS = {
     "bpx_execution.py", "bpx_policy_bridge.py", "damiao_motor_node", "feetech_motor_node",
     "teleop_robot_bridge_node", "wrist_camera_node", "tracer_base_node",
@@ -207,13 +208,16 @@ def main():
             if not path.exists():
                 raise FileNotFoundError(f"找不到 {path}")
         execution = [SYSTEM_PYTHON, str(ROOT / "scripts/bpx_execution.py"),
-                     "--base-secured", "--config", str(args.config.resolve())]
+                     "--base-secured", "--config", str(args.config.resolve()),
+                     "--command-topic", RETAIL_COMMAND_TOPIC]
         if args.waist_secured:
             execution.append("--waist-secured")
         if args.policy_config:
             execution += ["--policy-config", str(args.policy_config.resolve())]
         stack = Startup(operator)
         stack.check_execution(control_setup, execution)
+        motor_launch = ["roslaunch", "--log", str(ROOT / "bpx/config/retail_motors.launch"),
+                        "command_topic:=" + RETAIL_COMMAND_TOPIC]
         if args.check:
             require_idle()
             say(f"检查通过。达妙 CAN 接口 {damiao_can(args.damiao_can)}")
@@ -236,12 +240,12 @@ def main():
                 prepare_damiao_can(interface)
                 if stack.stopping:
                     return
-                stack.launch("Feetech 电机", control_setup, ["roslaunch", "feetech_motor", "feetech_motor.launch"],
-                             root=True)
+                say("电机详细日志写入 ROS 日志目录 /root/.ros/log")
+                stack.launch("Feetech 电机", control_setup, [*motor_launch, "feetech:=true"], root=True)
                 motors_started = True
                 stack.wait_for(lambda state: "/feedback_feetech_joint_states" in dict(state[0]), "Feetech 反馈")
                 stack.launch("Damiao 电机", control_setup,
-                             ["roslaunch", "damiao_motor", "damiao_motor.launch", "servo_port:=" + interface], root=True)
+                             [*motor_launch, "feetech:=false", "servo_port:=" + interface], root=True)
                 stack.wait_for(lambda state: MOTORS <= set(dict(state[0])), "双臂驱动反馈")
                 stack.launch("零售策略桥", control_setup, execution)
                 say("在零售管理员页确认订单。离开前先结束订单并支撑机械臂，再按 Ctrl+C 停止驱动。")
