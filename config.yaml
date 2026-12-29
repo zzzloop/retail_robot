@@ -35,7 +35,7 @@ pick:
 
 vla:
   host: "127.0.0.1"
-  port: 28643
+  port: 23789
   scheme: "ws"
   api_key_env: "RETAIL_OPENPI_API_KEY"
   checkpoint_config: null     # 部署记录：须与 OpenPI 服务实际启动配置一致。

@@ -35,7 +35,7 @@ pick:
 
 vla:
   host: "192.168.50.227"
-  port: 28643
+  port: 23789
   scheme: "ws"
   api_key_env: "RETAIL_OPENPI_API_KEY"
   checkpoint_config: null

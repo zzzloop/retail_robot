@@ -9,7 +9,7 @@
 
 默认连接 http://127.0.0.1:28641，使用模拟硬件、模拟导航和模拟 VLA。
 
-在实验室工控机 192.168.50.120 上使用 config.lan.yaml。它将订单服务指向 192.168.50.227:28641，并把 OpenPI 推理地址预设为 192.168.50.227:28643。局域网配置使用 robot_auth: ip，服务器检查工控机来源地址，无需令牌。旧配置副本也可在两侧增加顶层字段 robot_auth: ip，服务器保留 robot_allowed_ip。
+在实验室工控机 192.168.50.120 上使用 config.lan.yaml。它将订单服务指向 192.168.50.227:28641，并把 OpenPI 推理地址预设为 192.168.50.227:23789。局域网配置使用 robot_auth: ip，服务器检查工控机来源地址，无需令牌。旧配置副本也可在两侧增加顶层字段 robot_auth: ip，服务器保留 robot_allowed_ip。
 
     conda activate retail_robot
     python main.py --config config.lan.yaml
@@ -23,7 +23,11 @@
     bash scripts/wifi_link.sh
     bash scripts/wifi_link.sh watch
 
-如果无线省电处于开启状态，可以在设备空闲时执行 `bash scripts/wifi_link.sh power-test`。它会尝试临时关闭省电，测量 105 秒，退出时还原。可对照 Unix 时间检查丢包是否与驱动报告的扫描或重连事件重合。若关闭省电确实改善链路，用 `bash scripts/wifi_link.sh save-power-off` 对当前网卡生效，并保存到该网络配置。脚本不会主动断开网卡。
+如果无线省电处于开启状态，可以在设备空闲时执行 `bash scripts/wifi_link.sh power-test`。它会尝试临时关闭省电，测量 105 秒，退出时还原。可对照 Unix 时间检查丢包是否与驱动报告的扫描或重连事件重合。若关闭省电确实改善链路，用 `bash scripts/wifi_link.sh save-power-off` 对当前网卡生效，并保存到该网络配置。
+
+若中断与长时间扫描重合，在机器人空闲、零售和控制程序停止后，从工控机本地终端执行 `bash scripts/wifi_link.sh ap-test`。测试会临时复制当前 NetworkManager 配置，绑定当前 5 GHz 接入点的 BSSID，测量 105 秒后恢复原连接。切换和恢复时各有一次 Wi-Fi 重连，SSH 可能中断。对比测试前后的丢包和扫描事件。
+
+若测试有效且全程只用一个接入点，可运行 `bash scripts/wifi_link.sh save-ap 已验证的BSSID`，在下一次连接时生效。保存前会检查当前 BSSID 并打印还原命令。锁定会限制漫游，具体效果取决于驱动和其他扫描程序。
 
 ## 一代 BPX 只读检查
 
@@ -34,7 +38,7 @@
 
 脚本默认读取 ~/ROS/openpi_bpx_ros1/config/bpx_policy.json，复用这套桥的图像解码器和关节映射。安装路径不同时用 --bridge-dir 指定。输出三路图像形状、23 维 qpos、夹爪反馈和腰部来源。腰部缺反馈时，只有既有桥允许使用配置姿态才会标记为 configured_frozen_position。对齐检查使用本机消息到达时间。
 
-启动零售用的 π0.5 WebSocket 服务后，可以用同一套传感器做一次真实推理。默认读取 config.lan.yaml 中的推理地址 192.168.50.227:28643，可通过 --config 指向本地副本。
+服务器管理员页启动 π0.5 并显示就绪后，可以用同一套传感器做一次真实推理。默认读取 config.lan.yaml 中的推理地址 192.168.50.227:23789，使用本地副本时请同步更新 vla.port。切换模型期间暂停独立推理检查及其他 BPX 控制台的策略执行。
 
     /usr/bin/python3 scripts/check_bpx.py --infer chips_blue --arm left
 
