@@ -18,6 +18,47 @@ CAMERAS = ("left_eye", "left_wrist", "right_wrist")
 JOINTS = {"eyou": 3, "damiao": 8, "feetech": 10}
 SHAPE = (360, 640, 3)
 
+# Observation defaults from the desktop BPX bridge. Older deployed JSON files
+# store only overrides, so reading them directly misses these values.
+OBSERVATION_DEFAULTS = {
+    "require_eyou_feedback": False,
+    "frozen_waist_position": [0.0, 0.0, 0.0],
+    "sensor_timeout_sec": 0.5,
+    "max_image_skew_sec": 0.2,
+    "max_feedback_skew_sec": 0.2,
+    "topics": {
+        "left_eye": "/data/left_eye_image",
+        "left_wrist": "/data/left_wrist_image",
+        "right_wrist": "/data/right_wrist_image",
+        "feedback_eyou": "/feedback_eyou_joint_states",
+        "feedback_damiao": "/feedback_damiao_joint_states",
+        "feedback_feetech": "/feedback_feetech_joint_states",
+    },
+}
+
+
+def load_observation_config(path, mapping):
+    saved = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(saved, dict) or not isinstance(saved.get("topics", {}), dict):
+        raise ValueError("BPX 运行配置与 topics 须为 JSON 对象")
+    config = {**OBSERVATION_DEFAULTS, **saved}
+    config["topics"] = {**OBSERVATION_DEFAULTS["topics"], **saved.get("topics", {})}
+    for key in ("sensor_timeout_sec", "max_image_skew_sec", "max_feedback_skew_sec"):
+        value = float(config[key])
+        if not math.isfinite(value) or value <= 0:
+            raise ValueError("无效的 BPX 配置：" + key)
+        config[key] = value
+    if type(config["require_eyou_feedback"]) is not bool:
+        raise ValueError("require_eyou_feedback 须为布尔值")
+    waist = config["frozen_waist_position"]
+    if (not isinstance(waist, list) or len(waist) != JOINTS["eyou"]
+            or any(type(q) not in (int, float) or not math.isfinite(q) for q in waist)):
+        raise ValueError("frozen_waist_position 须包含三个有限数值")
+    limits = zip(waist, mapping.HARDWARE_LOWER, mapping.HARDWARE_UPPER)
+    if any(not low <= q <= high for q, low, high in limits):
+        raise ValueError("固定腰部姿态超出 BPX 限位")
+    return config
+
 
 class Snapshot:
     def __init__(self, config, decode_rgb):
@@ -58,7 +99,7 @@ class Snapshot:
         for keys, limit in ((CAMERAS, "max_image_skew_sec"), (self.feedback_keys, "max_feedback_skew_sec")):
             times = [fresh[key][0] for key in keys]
             if max(times) - min(times) > self.config[limit]:
-                raise RuntimeError("数据到达时间差超过 " + limit)
+                raise RuntimeError(f"{', '.join(keys)} 到达时间差超过 {self.config[limit]:g} 秒")
         return {key: sample[1] for key, sample in fresh.items()}
 
 
@@ -123,14 +164,7 @@ def check(args):
     import bpx_mapping
     from ros_image import image_message_to_rgb
 
-    config = json.loads(path.read_text(encoding="utf-8"))
-    for key in ("sensor_timeout_sec", "max_image_skew_sec", "max_feedback_skew_sec"):
-        value = float(config[key])
-        if not math.isfinite(value) or value <= 0:
-            raise ValueError("无效的 BPX 配置：" + key)
-        config[key] = value
-    if type(config["require_eyou_feedback"]) is not bool:
-        raise ValueError("请核对 require_eyou_feedback")
+    config = load_observation_config(path, bpx_mapping)
     settings = yaml.safe_load(args.config.read_text(encoding="utf-8"))
     vla = settings["vla"]
     client = None
