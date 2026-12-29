@@ -222,8 +222,9 @@ def check(args):
     config = load_observation_config(path, bpx_mapping)
     settings = yaml.safe_load(args.config.read_text(encoding="utf-8"))
     vla = settings["vla"]
+    order_mode = getattr(args, "order_inference", False)
     client = None
-    if args.infer:
+    if args.infer or order_mode:
         from openpi_websocket_client import OpenPiWebsocketClient
 
         if (vla["state_dim"], vla["action_dim"], vla["action_horizon"]) != (23, 23, 30):
@@ -232,7 +233,7 @@ def check(args):
             raise ValueError("此检查使用一代 BPX 的 ws 客户端")
         client = OpenPiWebsocketClient(vla["host"], vla["port"], 3.0, vla["inference_timeout_seconds"])
 
-    def inspect(read):
+    def inspect(read, order=None):
         if client:
             client.connect()
         samples = read()
@@ -244,20 +245,22 @@ def check(args):
                   "qpos_shape": list(qpos.shape), "gripper_angles_rad": measured[19:21].tolist(),
                   "motion_commands_sent": 0}
         if client:
-            prompt = validate_prompt(args.infer, args.arm, PROMPTS[args.infer][args.arm])
+            product, arm, prompt = (order["product_id"], order["arm"], order["prompt"]) if order else (
+                args.infer, args.arm, PROMPTS[args.infer][args.arm])
+            prompt = validate_prompt(product, arm, prompt)
             started = time.monotonic()
             result = client.infer({"images": {k: samples[k] for k in CAMERAS}, "qpos": qpos, "prompt": prompt})
             report.update(prompt=prompt, inference_ms=round((time.monotonic() - started) * 1000, 1))
-            report.update(check_chunk(result["actions"], args.arm, waist, measured, bpx_mapping))
+            report.update(check_chunk(result["actions"], arm, waist, measured, bpx_mapping))
             report["policy_endpoint"] = f"{vla['host']}:{vla['port']}"
         return report
 
     try:
-        if args.monitor:
+        if args.monitor or order_mode:
             from bpx_monitor import monitor
 
             capture(config, args.timeout, image_message_to_rgb,
-                    lambda buffer: monitor(buffer, settings, inspect if client else None))
+                    lambda buffer: monitor(buffer, settings, inspect if client else None, order_mode))
             return None
         return inspect(lambda: capture(config, args.timeout, image_message_to_rgb))
     finally:
@@ -274,10 +277,11 @@ def main():
     parser.add_argument("--arm", choices=ARMS)
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--monitor", action="store_true", help="持续向零售管理页发送预览，指定 --infer 时额外执行一次只读推理")
+    modes.add_argument("--order-inference", action="store_true", help="上报相机预览，接收订单并在管理员确认后运行一次只读推理")
     modes.add_argument("--bridge-status", action="store_true", help="只读查看原 BPX 控制台的网络和传感器状态")
     args = parser.parse_args()
-    if args.bridge_status and (args.infer or args.arm):
-        parser.error("--bridge-status 单独运行")
+    if (args.bridge_status or args.order_inference) and (args.infer or args.arm):
+        parser.error("--bridge-status 和 --order-inference 不与 --infer 或 --arm 合用")
     if bool(args.infer) != bool(args.arm):
         parser.error("单次推理需要同时指定 --infer 商品ID 和 --arm left/right")
     if not math.isfinite(args.timeout) or args.timeout <= 0:

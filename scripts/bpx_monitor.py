@@ -25,8 +25,9 @@ def encode_previews(samples):
     return previews
 
 
-def monitor(buffer, config, infer_once):
+def monitor(buffer, config, infer_once, order_mode=False):
     import rospy
+    from bpx_orders import InferenceOrders
 
     endpoint = config["server_url"].rstrip("/") + "/api/robot/sync"
     headers = {"Content-Type": "application/json"}
@@ -36,8 +37,10 @@ def monitor(buffer, config, infer_once):
             headers["X-Robot-Token"] = token
     opener = build_opener(ProxyHandler({}))
     packet = {"worker_id": uuid.uuid4().hex, "protocol_version": 2,
-              "navigation_mode": "mock", "simulation": True, "available": False}
+              "navigation_mode": "fixed" if order_mode else "mock", "simulation": not order_mode,
+              "available": False}
     progress = {"text": "等待推理" if infer_once else "相机预览"}
+    orders = InferenceOrders(buffer, infer_once, config["operator_timeout_seconds"]) if order_mode else None
 
     def verify():
         try:
@@ -48,33 +51,54 @@ def monitor(buffer, config, infer_once):
             progress["text"] = f"推理失败 · {exc}"
             print(progress["text"], flush=True)
 
-    worker = threading.Thread(target=verify, daemon=True) if infer_once else None
+    def sync(payload):
+        timeout = float(config["request_timeout_seconds"])
+        request = Request(endpoint, data=json.dumps(payload).encode("utf-8"), headers=headers, method="POST")
+        start = time.monotonic()
+        with opener.open(request, timeout=timeout) as response:
+            reply = json.load(response)
+        if not isinstance(reply, dict) or reply.get("protocol_version") != 2 or time.monotonic() - start >= timeout:
+            raise RuntimeError("零售服务器响应已过期或协议不兼容")
+        return reply
+
+    worker = threading.Thread(target=verify, daemon=True) if infer_once and not orders else None
     if worker:
         worker.start()
     last_preview = -float("inf")
     last_error = None
     online = False
+    last_sync = None
     try:
         while not rospy.is_shutdown():
             now = time.monotonic()
             payload = dict(packet, detail="BPX 只读 · " + progress["text"])
+            if orders:
+                if last_sync is not None and now - last_sync >= config["lease_seconds"]:
+                    orders.fail_active("零售订单同步已超时，结束本次只读任务")
+                available, detail = orders.status()
+                payload.update(available=available, detail="BPX 只读 · " + detail, task=orders.report)
             if now - last_preview >= 1.2:
                 try:
                     payload["previews"] = encode_previews(buffer.read())
                 except (RuntimeError, ValueError) as exc:
                     payload.update(previews={}, detail=f"BPX 只读 · {exc}")
-            request = Request(endpoint, data=json.dumps(payload).encode("utf-8"), headers=headers, method="POST")
             try:
-                with opener.open(request, timeout=1) as response:
-                    reply = json.load(response)
-                if reply.get("protocol_version") != 2 or not reply.get("accepted") or reply.get("assignment"):
+                reply = sync(payload)
+                if orders:
+                    if last_sync is not None and time.monotonic() - last_sync >= config["lease_seconds"]:
+                        orders.fail_active("零售订单同步已超时，结束本次只读任务")
+                    orders.receive(reply)
+                elif not reply.get("accepted") or reply.get("assignment"):
                     raise RuntimeError("零售服务器拒绝只读工控机状态")
-            except (OSError, ValueError, RuntimeError) as exc:
+            except (OSError, ValueError, KeyError, RuntimeError) as exc:
+                if orders:
+                    orders.fail_active("零售订单同步失败，结束本次只读任务")
                 if str(exc) != last_error:
                     print(f"预览上报失败：{exc}。请确认当前没有其他零售工控机进程。", flush=True)
                 last_error = str(exc)
                 online = False
             else:
+                last_sync = now
                 last_error = None
                 if "previews" in payload:
                     last_preview = now
@@ -83,6 +107,14 @@ def monitor(buffer, config, infer_once):
                 online = True
             time.sleep(0.35)
     finally:
+        if orders:
+            orders.fail_active("工控机已结束只读监看", "CANCELLED")
+            if orders.report and online:
+                try:
+                    sync(dict(packet, task=orders.report, detail="BPX 只读 · 监看已结束"))
+                except (OSError, ValueError, RuntimeError):
+                    pass
+            orders.close()
         # The BPX socket is closed by check_bpx after the single request finishes or times out.
         if worker:
             worker.join()

@@ -62,6 +62,15 @@
 
 `network_connected: true` 表示桥已完成 OpenPI 握手和元数据读取。桥仍在等待时，根据 `sensors.missing`、`sensors.stale` 和两项 `skew_sec` 检查相机或关节反馈。若网络未连接，核对输出的 `server` 是否为 `192.168.50.227:23789`，并查看 `network_error`。原桥从 `~/ROS/openpi_bpx_ros1/config/bpx_policy.json` 读取部署配置，零售工控机配置里的修改不会传给原桥。
 
+### 用订单触发真实 π0.5 推理
+
+服务器和工控机都需更新。在零售管理员页启动 49999，等模型就绪。保持原 BPX 控制台的驱动和相机运行，策略保持停用。在工控机退出零售模拟订单进程或原来的 `--monitor`，从当前项目目录运行。
+
+    source ~/ROS/humanoid_control_ws/devel/setup.bash
+    /usr/bin/python3 scripts/check_bpx.py --order-inference
+
+从顾客页提交蓝色薯片订单。可直接点选，也可输入「请用左手拿蓝色薯片」。在管理员页点击「确认开始只读推理」。工控机在确认后读取新鲜的三路画面及关节反馈，将订单内校验过的英文指令发给 π0.5，页面回报动作形状及耗时。此模式无电机发布器，无需为订单启用旧控制台策略。
+
 ## 一代 TRACER 底盘独立检查
 
 在已运行的 ROS1 系统上，从独立终端检查现有话题和状态。使用 --seconds 0 仅查询 ROS 图，默认再采样 3 秒 /tracer_status。脚本不启动底盘驱动，不切换控制模式，不发布 /cmd_vel，也不向订单流程授予移动许可。
