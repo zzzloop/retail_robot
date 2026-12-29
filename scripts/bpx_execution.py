@@ -1,0 +1,407 @@
+"""Drive one confirmed stationary retail order through the existing BPX ROS1 bridge."""
+
+import argparse
+import sys
+import threading
+import time
+from pathlib import Path
+
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+
+from bpx_monitor import monitor
+from bpx_orders import InferenceOrders, TERMINAL, timestamp
+from check_bpx import require_ros_master
+
+
+CHECKPOINT = "pi05_bpx_cf_ours/bpx_quad_diff_fm_bs4_v004/49999"
+LEFT = [3, 4, 5, 6, 13, 14, 15, 19]
+LEFT_ARM = LEFT[:-1]
+GRIPPERS = [19, 20]
+MAX_GRASP_SECONDS = 20.0
+MAX_POSE_SECONDS = 45.0
+MAX_ACTION_AGE = 1.2
+WATCHDOG_AGE = 1.0
+
+
+def make_bridge(stock):
+    """Keep BPX's feedback, pose planner, OpenPI client and command publisher."""
+    np = stock.np
+    mapping = stock.bpx_mapping
+
+    class RetailBridge(stock.BpxPolicyBridge):
+        def __init__(self, config, waist_secured=False):
+            self.waist_secured = waist_secured
+            self.graph_at = 0.0
+            self.trial = None
+            self.used = False
+            self.outcome = {}
+            super().__init__(config)
+            threading.Thread(target=self._watch_lease, name="retail-lease", daemon=True).start()
+
+        def read(self):
+            with self.lock:
+                now = time.monotonic()
+                frames = {key: self.images[key] for key in stock.IMAGE_KEYS
+                          if now - self.image_times.get(key, float("-inf")) <= self.sensor_timeout_sec}
+            if len(frames) != len(stock.IMAGE_KEYS):
+                raise RuntimeError("等待三路相机")
+            return frames
+
+        def status_locked(self):
+            report = super().status_locked()
+            report.update(can_enable=False, can_start_pose=False)
+            return report
+
+        def set_start_pose(self):
+            return {"ok": False, "error": "本次回位由零售管理员确认后的订单触发"}
+
+        def set_prompt(self, prompt):
+            return {"ok": False, "error": "指令来自当前零售订单"}
+
+        def set_enabled(self, requested):
+            if requested:
+                return {"ok": False, "error": "本次策略使能由零售管理员确认后的订单触发"}
+            self.stop("现场停用")
+            return {"ok": True, "status": self.status()}
+
+        def _publisher_watchdog_loop(self):
+            while not self.shutdown_event.is_set() and not stock.rospy.is_shutdown():
+                try:
+                    own = stock.rospy.get_name()
+                    published, subscribed, _ = stock.rosgraph.Master(own).getSystemState()
+                    publishers = dict(published)
+                    topic = stock.rospy.resolve_name(self.topics["command"])
+                    conflicts = sorted(set(publishers.get(topic, [])) - {own})
+                    error = "/cmd_vel 存在发布者，请隔离底盘控制" if publishers.get("/cmd_vel") else ""
+                    consumers = set(dict(subscribed).get(topic, []))
+                    for key in ("feedback_damiao", "feedback_feetech"):
+                        nodes = set(publishers.get(stock.rospy.resolve_name(self.topics[key]), []))
+                        if not error and (len(nodes) != 1 or not nodes <= consumers):
+                            error = f"{key} 的驱动未同时发布反馈并订阅电机命令"
+                    checked_at = time.monotonic()
+                except Exception as exc:
+                    conflicts, error, checked_at = [], str(exc), 0.0
+                with self.lock:
+                    self.command_conflicts = conflicts
+                    self.publisher_check_error = error
+                    self.graph_at = checked_at
+                self.shutdown_event.wait(0.25)
+
+        def _query_command_conflicts(self):
+            with self.lock:
+                if self.publisher_check_error or time.monotonic() - self.graph_at >= WATCHDOG_AGE:
+                    raise RuntimeError(self.publisher_check_error or "ROS 控制权检查已过期")
+                return self.command_conflicts.copy()
+
+        def _guard_reason(self, now):
+            if self.publisher_check_error or self.command_conflicts or now - self.graph_at >= WATCHDOG_AGE:
+                return "ROS 电机命令独占检查未通过或底盘发布者存在"
+            if self.command_publisher.get_num_connections() < 2:
+                return "Damiao / Feetech 电机订阅未就绪"
+            if not self.network_connected or not self.client.connected:
+                return "OpenPI 连接中断"
+            if not self._sensor_report_locked(now)["ready"]:
+                return "相机或关节反馈不齐或超时"
+            eyou_time = self.feedback_times.get("eyou")
+            if eyou_time is not None and now - eyou_time > self.sensor_timeout_sec:
+                return "Eyou 腰部反馈已过期"
+            if eyou_time is None and not self.waist_secured:
+                return "缺少 Eyou 腰部反馈"
+            if (self.trial is not None and eyou_time is not None
+                    and np.any(np.abs(self.feedback["eyou"] - self.trial["waist"]) > stock.START_POSE_TRACKING_WINDOW_RAD)):
+                return "Eyou 腰部偏离保持姿态"
+            return ""
+
+        def readiness(self):
+            with self.lock:
+                if self.used:
+                    return "本次实机试验已结束，现场检查后可重启进程复测"
+                if not self.publish_commands:
+                    return "原 BPX 配置处于 DRY-RUN"
+                return self._guard_reason(time.monotonic())
+
+        def _measured(self):
+            return mapping.hardware_feedback_vector(
+                self._waist_hold_locked(), self.feedback["damiao"], self.feedback["feetech"]
+            )
+
+        def begin(self, order, permit):
+            with self.lock:
+                reason = self.readiness()
+                if reason or permit <= time.monotonic():
+                    raise RuntimeError(reason or "实机执行授权已过期")
+                measured = self._measured()
+                outside = np.flatnonzero((measured < mapping.HARDWARE_LOWER) | (measured > mapping.HARDWARE_UPPER))
+                if outside.size:
+                    index = outside[0]
+                    raise RuntimeError(f"{mapping.COMMAND_NAMES[index]} 实测 {measured[index]:.4f} rad，超出 BPX 限位")
+                result = super().set_start_pose()
+                if not result["ok"]:
+                    raise RuntimeError(result.get("error") or "BPX 拒绝回位")
+                self.used = True
+                self.trial = {"id": order["task_id"], "prompt": order["prompt"], "permit": permit,
+                              "waist": measured[:3].copy(), "last": None, "sent": 0, "active": False,
+                              "inference_baseline": self.inference_count,
+                              "deadline": time.monotonic() + MAX_POSE_SECONDS}
+                self.outcome = {}
+                self._enforce(time.monotonic())
+                return self._snapshot()
+
+        def update(self, task_id, permit):
+            with self.lock:
+                now = time.monotonic()
+                self._enforce(now)
+                if self.trial is None:
+                    return self._snapshot()
+                if task_id != self.trial["id"] or now >= permit:
+                    self._finish_locked("实机执行授权已过期或订单编号不一致")
+                    return self._snapshot()
+                self.trial["permit"] = permit
+                if not self.trial["active"] and self.start_pose_phase == "reached":
+                    previous = self.trial["last"]
+                    measured = self._measured()
+                    if np.any(np.abs(measured[3:] - self.start_pose_target[3:]) > self.start_pose_tolerance):
+                        self._finish_locked("双臂反馈已偏离起始姿态")
+                    elif previous is None:
+                        self._finish_locked("回位没有已发布的关节目标")
+                    else:
+                        self.prompt = self.trial["prompt"]
+                        result = super().set_enabled(True)
+                        if not result["ok"]:
+                            self._finish_locked(result.get("error") or "BPX 拒绝启用策略")
+                        else:
+                            self.trial["active"] = True
+                            self.trial["deadline"] = now + MAX_GRASP_SECONDS
+                            self.trial["first_action_deadline"] = now + 3.0
+                return self._snapshot()
+
+        def _snapshot(self):
+            if self.trial is None:
+                return self.outcome.copy()
+            trial = self.trial
+            return {"stage": "pick" if trial["active"] else "pose", "sent": trial["sent"],
+                    "inferences": self.inference_count - trial["inference_baseline"],
+                    "inference_ms": self.last_inference_ms}
+
+        def stop(self, reason, success=False):
+            with self.lock:
+                self._enforce(time.monotonic())
+                if self.trial is not None:
+                    self._finish_locked(reason, success and self.trial["sent"] > 0)
+                return self._snapshot()
+
+        def _enforce(self, now):
+            trial = self.trial
+            if trial is None:
+                return
+            reason = self._guard_reason(now)
+            if now >= trial["permit"]:
+                reason = "零售订单通信授权过期"
+            elif now >= trial["deadline"]:
+                reason = "左臂抓取到达 20 秒上限" if trial["active"] else "双臂回位超过 45 秒"
+            elif trial["active"] and not trial["sent"] and now >= trial["first_action_deadline"]:
+                reason = "3 秒内未收到可执行的首个动作块"
+            if reason:
+                self._finish_locked(reason)
+
+        def _watch_lease(self):
+            while not self.shutdown_event.wait(0.02):
+                with self.lock:
+                    self._enforce(time.monotonic())
+
+        def _suspend_policy_locked(self, reason):
+            if self.trial is not None:
+                self._finish_locked(reason)
+
+        def _disable_locked(self, reason, fault):
+            if self.trial is not None:
+                self._finish_locked(reason)
+                return False
+            return super()._disable_locked(reason, fault)
+
+        def _finish_locked(self, reason, success=False):
+            trial, self.trial = self.trial, None
+            super()._disable_locked(reason, fault=not success)
+            self.outcome = {"stage": "stopped", "reason": reason, "success": False, "sent": trial["sent"],
+                            "inferences": self.inference_count - trial["inference_baseline"], "hold_sent": False,
+                            "inference_ms": self.last_inference_ms}
+            last = trial["last"]
+            now = time.monotonic()
+            if (last is None or self.publisher_check_error or self.command_conflicts
+                    or now - self.graph_at >= WATCHDOG_AGE or self.command_publisher.get_num_connections() < 2):
+                return
+            hold = last.copy()
+            if all(now - self.feedback_times.get(key, float("-inf")) <= self.sensor_timeout_sec
+                   for key in ("damiao", "feetech")):
+                measured = self._measured()
+                indices = LEFT_ARM if trial["active"] else list(range(3, GRIPPERS[0]))
+                hold[indices] = np.clip(measured[indices], mapping.HARDWARE_LOWER[indices], mapping.HARDWARE_UPPER[indices])
+            try:
+                super()._publish_command(hold)
+            except Exception as exc:
+                self.outcome["reason"] += f"；保持命令发布失败：{exc}"
+            else:
+                self.outcome.update(hold_sent=True, success=success)
+
+        def _publish_command(self, command):
+            now = time.monotonic()
+            self._enforce(now)
+            trial = self.trial
+            if trial is None:
+                return
+            if self.start_pose_active:
+                target = command.copy()
+                target[:3] = trial["waist"]
+            else:
+                if not self.enabled or not trial["active"] or self.active_chunk is None:
+                    return
+                if (self.last_chunk_time is None or now - self.last_chunk_time > MAX_ACTION_AGE
+                        or self.last_observation_to_action_ms is None
+                        or self.last_observation_to_action_ms > MAX_ACTION_AGE * 1000
+                        or self.transient_hold_reason):
+                    self._finish_locked("π0.5 动作块已过期或供给中断")
+                    return
+                previous = trial["last"]
+                target = previous.copy()
+                step = self.start_pose_max_step.copy()
+                step[LEFT_ARM] = np.minimum(step[LEFT_ARM], 0.2 / self.control_rate_hz)
+                step[LEFT[-1]] = min(step[LEFT[-1]], 0.35 / self.control_rate_hz)
+                target[LEFT] += np.clip(command[LEFT] - previous[LEFT], -step[LEFT], step[LEFT])
+                measured = self._measured()
+                lead = stock.START_POSE_TRACKING_WINDOW_RAD
+                lo = np.maximum(previous[LEFT_ARM] - step[LEFT_ARM], measured[LEFT_ARM] - lead)
+                hi = np.minimum(previous[LEFT_ARM] + step[LEFT_ARM], measured[LEFT_ARM] + lead)
+                if np.any(lo > hi):
+                    self._finish_locked("左臂实测位置已脱离跟随范围")
+                    return
+                target[LEFT_ARM] = np.clip(target[LEFT_ARM], lo, hi)
+            target = np.clip(target, mapping.HARDWARE_LOWER, mapping.HARDWARE_UPPER)
+            super()._publish_command(target)
+            trial["last"] = target
+            if trial["active"]:
+                trial["sent"] += 1
+
+    return RetailBridge
+
+
+class PickOrders(InferenceOrders):
+    navigation_mode = "bpx_pick"
+    confirmation = "confirm_bpx_pick"
+    confirmation_label = "确认底盘已物理固定、双臂活动范围无人、急停可用。确认后双臂回位，随后执行左臂抓蓝色薯片。"
+    waiting_message = "等待管理员确认 BPX 双臂回位和左臂实机抓取"
+    start_phase = "BPX_START_POSE"
+    start_message = "已确认，准备执行 BPX 双臂回位"
+
+    def __init__(self, bridge, timeout):
+        super().__init__(bridge, None, timeout)
+        self.bridge = bridge
+        self.started = False
+
+    def validate_order(self, order):
+        super().validate_order(order)
+        if (order["product_id"], order["arm"], order.get("checkpoint")) != ("chips_blue", "left", CHECKPOINT):
+            raise ValueError("实机台架只执行 49999 左臂抓蓝色薯片")
+
+    def status(self):
+        if self.report:
+            return False, self.report["message"]
+        error = self.bridge.readiness()
+        return not error, error or "可接单 · BPX 左臂实机测试"
+
+    def fail_active(self, message, phase="FAILED"):
+        if self.report and self.report["phase"] not in TERMINAL and self.started:
+            state = self.bridge.stop(message)
+            self._update_metrics(state)
+            if state.get("hold_sent") is False:
+                message += "；请现场核对机械臂保持状态"
+            self.report["pick_ended_at"] = timestamp()
+        super().fail_active(message, phase)
+
+    def _update_metrics(self, state):
+        if state.get("inferences"):
+            self.report.update(prompt_sent=self.order["prompt"], action_shape=[30, 23])
+            if state.get("inference_ms") is not None:
+                self.report["inference_ms"] = [round(state["inference_ms"], 1)]
+        if "hold_sent" in state:
+            self.report["hold_sent"] = state["hold_sent"]
+        if self.report.get("policy_commands") != state.get("sent"):
+            self.report.update(policy_commands=state.get("sent"), sequence=self.report["sequence"] + 1)
+
+    def _accept(self, order):
+        self.started = False
+        super()._accept(order)
+
+    def advance(self, controls, permit):
+        try:
+            if not self.started:
+                self.started = True
+                state = self.bridge.begin(self.order, permit)
+            else:
+                state = self.bridge.update(self.order["task_id"], permit)
+        except (RuntimeError, ValueError) as exc:
+            self.fail_active(f"BPX 实机控制中止：{exc}")
+            return
+        self._update_metrics(state)
+        if state["stage"] == "stopped":
+            self.fail_active(state.get("reason") or "BPX 已停止")
+            return
+        if state["stage"] == "pick" and self.report["phase"] == "BPX_START_POSE":
+            self.report["pick_started_at"] = timestamp()
+            self._phase("VLA_PICK", "双臂已回位，49999 正在执行左臂抓取")
+        if state["sent"] and not self.report.get("wait"):
+            self._gate("confirm_pick", "确认商品已抓稳。确认后停止策略并保持夹爪当前目标。")
+            self._phase("VLA_PICK", "正在执行左臂抓取，抓稳后请确认停止")
+        for control in controls:
+            if self._match(control):
+                self._ack(control)
+                stopped = self.bridge.stop("管理员确认已抓稳", success=True)
+                self.report.update(wait=None, pick_ended_at=timestamp())
+                self._update_metrics(stopped)
+                if stopped.get("success") and stopped.get("hold_sent"):
+                    self.report["pick_verification"] = "manual"
+                    self._phase("DONE", "管理员确认抓稳，BPX 已停止策略并发送保持目标")
+                else:
+                    self.fail_active(stopped.get("reason") or "未确认保持命令已发布")
+                return
+
+
+def main():
+    import yaml
+
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--bridge-dir", type=Path, default=Path.home() / "ROS" / "openpi_bpx_ros1")
+    parser.add_argument("--config", type=Path, default=ROOT / "config.lan.yaml")
+    parser.add_argument("--base-secured", action="store_true", required=True, help="现场已固定底盘并隔离其驱动")
+    parser.add_argument("--waist-secured", action="store_true", help="Eyou 未上电且腰部已机械固定在现有 BPX 配置姿态")
+    args = parser.parse_args()
+    try:
+        require_ros_master()
+        sys.path.insert(0, str(args.bridge_dir.resolve() / "scripts"))
+        import bpx_policy_bridge as stock
+
+        config = stock.load_config(args.bridge_dir.resolve() / "config" / "bpx_policy.json")
+        retail = yaml.safe_load(args.config.read_text(encoding="utf-8"))
+        if (stock.bpx_mapping.HARDWARE_DIM, stock.bpx_mapping.MODEL_DIM, config["action_horizon"]) != (21, 23, 30):
+            raise ValueError("此模式需要一代 BPX 的 21 电机与 30×23 策略映射")
+        if [stock.bpx_mapping.COMMAND_NAMES[i] for i in LEFT] != [
+                "damiao_motor1", "damiao_motor2", "damiao_motor3", "damiao_motor4",
+                "feetech_motor3", "feetech_motor4", "feetech_motor5", "feetech_motor9"]:
+            raise ValueError("原 BPX 桥的左臂命令顺序与一代设备不符")
+        if not config["publish_commands"]:
+            raise ValueError("原 BPX 配置为 DRY-RUN，请核对现场已验收的实机配置")
+        if (config["server_host"], config["server_port"]) != (retail["vla"]["host"], retail["vla"]["port"]):
+            raise ValueError("原 BPX 桥和零售配置的 OpenPI 地址不同")
+        publishers, subscribers, services = stock.rosgraph.Master("/retail_bpx_preflight").getSystemState()
+        node = "/openpi_bpx_policy_bridge"
+        if any(node in nodes for _, nodes in publishers + subscribers + services):
+            raise RuntimeError("请先停掉旧控制台的 OpenPI 策略控制桥任务，保留电机和相机")
+        bridge = make_bridge(stock)(config, args.waist_secured)
+        monitor(bridge, retail, orders=PickOrders(bridge, retail["operator_timeout_seconds"]))
+    except (OSError, TypeError, ValueError, RuntimeError, KeyError, ImportError) as exc:
+        parser.exit(1, f"BPX 实机订单进程未启动：{exc}\n")
+
+
+if __name__ == "__main__":
+    main()

@@ -16,11 +16,18 @@ def timestamp():
 
 
 class InferenceOrders:
+    navigation_mode = "fixed"
+    confirmation = "confirm_inference"
+    confirmation_label = "确认采集当前三路相机和关节状态，并运行一次 π0.5 只读推理？"
+    waiting_message = "等待管理员确认 π0.5 只读推理"
+    start_phase = "VLA_INFERENCE"
+    start_message = "已确认，正在调用 π0.5 只读推理"
+
     def __init__(self, buffer, infer, operator_timeout):
         self.buffer = buffer
         self.infer = infer
         self.operator_timeout = operator_timeout
-        self.executor = ThreadPoolExecutor(max_workers=1)
+        self.executor = ThreadPoolExecutor(max_workers=1) if infer else None
         self.future = None
         self.report = None
         self.order = None
@@ -53,19 +60,28 @@ class InferenceOrders:
                        "message": "", "ack_controls": [], "operator_actions": [], "events": [],
                        "inference_ms": []}
         self.order = order
-        if order.get("navigation_mode") != "fixed" or order.get("simulation") is not False or order.get("station_id") != "fixed":
-            self.fail_active("订单模式与 BPX 只读监看不一致")
-            return
         try:
-            validate_prompt(order["product_id"], arm, order["prompt"])
+            self.validate_order(order)
         except (KeyError, ValueError) as exc:
             self.fail_active(str(exc))
             return
         self.deadline = monotonic() + self.operator_timeout
-        label = "确认采集当前三路相机和关节状态，并运行一次 π0.5 只读推理？"
-        self.report["wait"] = {"command": "confirm_inference", "station_id": "fixed",
-                               "gate_id": uuid4().hex, "label": label}
-        self._phase("WAITING_OPERATOR", "等待管理员确认 π0.5 只读推理")
+        self._gate(self.confirmation, self.confirmation_label)
+        self._phase("WAITING_OPERATOR", self.waiting_message)
+
+    def validate_order(self, order):
+        if (order.get("navigation_mode") != self.navigation_mode or order.get("simulation") is not False
+                or order.get("station_id") != "fixed"):
+            raise ValueError("订单模式与当前 BPX 工控机配置不一致")
+        validate_prompt(order["product_id"], order["arm"], order["prompt"])
+
+    def _gate(self, command, label):
+        self.report["wait"] = {"command": command, "station_id": "fixed", "gate_id": uuid4().hex, "label": label}
+
+    def _match(self, control):
+        gate = self.report.get("wait")
+        return gate and (control["action"], control.get("gate_id"), control.get("station_id")) == (
+            gate["command"], gate["gate_id"], gate["station_id"])
 
     def _ack(self, control):
         command_id = control["command_id"]
@@ -75,7 +91,7 @@ class InferenceOrders:
              "station_id": control.get("station_id")}
         )
 
-    def receive(self, reply):
+    def receive(self, reply, permit=None):
         if self.report and reply.get("terminal_ack") == self.report["task_id"]:
             if self.report["phase"] in TERMINAL:
                 self.report = self.order = None
@@ -96,23 +112,24 @@ class InferenceOrders:
         for control in controls:
             if control["action"] in {"pause", "cancel"}:
                 self._ack(control)
-                self.fail_active("管理员已终止本次只读推理", "CANCELLED")
+                self.fail_active("管理员已终止本次订单", "CANCELLED")
                 return
 
         if phase == "WAITING_OPERATOR":
             if monotonic() >= self.deadline:
                 self.fail_active("等待管理员确认超时")
                 return
-            gate = self.report["wait"]
             for control in controls:
-                if (control["action"], control.get("gate_id"), control.get("station_id")) == (
-                        gate["command"], gate["gate_id"], gate["station_id"]):
+                if self._match(control):
                     self._ack(control)
                     self.report["wait"] = None
-                    self._phase("VLA_INFERENCE", "已确认，正在调用 π0.5 只读推理")
+                    self._phase(self.start_phase, self.start_message)
                     return
             return
 
+        self.advance(controls, permit)
+
+    def advance(self, controls, permit):
         if self.future is None:
             # Wait for the server to acknowledge the transition before sending observations.
             self.future = self.executor.submit(self.infer, self.buffer.read, self.order)
@@ -128,4 +145,5 @@ class InferenceOrders:
                 self._phase("DONE", f"π0.5 只读推理通过 · 30×23 · {elapsed:g} ms")
 
     def close(self):
-        self.executor.shutdown()
+        if self.executor is not None:
+            self.executor.shutdown()
