@@ -31,9 +31,17 @@
 
 ## 一代 BPX 只读检查
 
-这里使用已有 ROS1 Noetic 的 Python 环境，与订单进程的 Conda 环境分开。先确认 ROS 主节点、三路相机与关节反馈已在发布，在工控机新开一个 ROS 终端，进入 retail_robot 目录执行。
+这里使用已有 ROS1 Noetic 的系统 Python。`source` 只加载工作区环境。若 `localhost:11311` 无法注册节点，先在工控机通过原 BPX 控制台启动硬件，再确认检查终端使用同一个 ROS master。
+
+1. 确认底盘已驻停、机械臂周围清空、现场急停可用。在工控机运行 `cd ~/ROS/openpi-bpx-control-center && bash start_console.sh`。打开终端打印的页面，点击「一键启动」。现场只运行这一个控制台。它按原顺序启动 Feetech、CAN、Damiao、腕部相机、机器人网络桥及 OpenPI 控制桥，策略初始为停用。
+2. 在另一个终端加载工作区后运行 `rostopic list`，核对三路相机和 Damiao、Feetech 反馈。若列表仍连不上，查看原控制台的驱动启动日志及其 ROS master 地址。若只看到 `/rosout`，继续检查原控制台的相机及驱动进程。
+3. 在原控制台确认传感器就绪，再由现场操作员执行「移动到任务起始姿态」并等待关节反馈确认到位。原桥使用已保存的起始姿态限速抬臂，腰部的 Eyou 三轴不参与回位。若原桥配置为 `DRY-RUN / NO OUTPUT`，该模式无法回位。实际抬臂使用已经验收的实机配置。
+4. 保持旧控制台的策略处于停用，用下方命令做单次推理或三路监看。`check_bpx.py` 只读取传感器和验证预测，报告中的 `waist_source` 区分腰部实测反馈与固定姿态输入。
+
+在工控机新开终端，进入 `retail_robot` 目录执行：
 
     source ~/ROS/humanoid_control_ws/devel/setup.bash
+    rostopic list
     /usr/bin/python3 scripts/check_bpx.py
 
 脚本默认读取 ~/ROS/openpi_bpx_ros1/config/bpx_policy.json，复用这套桥的图像解码器和关节映射。安装路径不同时用 --bridge-dir 指定。输出三路图像形状、23 维 qpos、夹爪反馈和腰部来源。腰部缺反馈时，只有既有桥允许使用配置姿态才会标记为 configured_frozen_position。对齐检查使用本机消息到达时间。

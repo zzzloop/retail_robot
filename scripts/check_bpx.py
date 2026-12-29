@@ -7,6 +7,8 @@ import sys
 import threading
 import time
 from pathlib import Path
+from xml.parsers.expat import ExpatError
+from xmlrpc.client import Error as XmlRpcError, ServerProxy, Transport
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
@@ -17,6 +19,7 @@ from vla.client import ARMS, PROMPTS, validate_prompt
 CAMERAS = ("left_eye", "left_wrist", "right_wrist")
 JOINTS = {"eyou": 3, "damiao": 8, "feetech": 10}
 SHAPE = (360, 640, 3)
+ROS_MASTER_TIMEOUT_SEC = 2.0
 
 # Observation defaults from the desktop BPX bridge. Older deployed JSON files
 # store only overrides, so reading them directly misses these values.
@@ -103,10 +106,34 @@ class Snapshot:
         return {key: sample[1] for key, sample in fresh.items()}
 
 
+class MasterTransport(Transport):
+    def make_connection(self, host):
+        connection = super().make_connection(host)
+        connection.timeout = ROS_MASTER_TIMEOUT_SEC
+        return connection
+
+
+def require_ros_master():
+    from rosgraph import get_master_uri
+
+    uri = get_master_uri()
+    try:
+        with ServerProxy(uri, transport=MasterTransport()) as master:
+            code, message, _ = master.getPid("/retail_bpx_check")
+        if code != 1:
+            raise ValueError(message)
+    except (OSError, ValueError, XmlRpcError, ExpatError) as exc:
+        raise RuntimeError(
+            f"无法连接 ROS1 master {uri}（{exc}）。"
+            "请在工控机用原 BPX 控制台启动硬件栈，并用 rostopic list 核对该终端的 ROS_MASTER_URI。"
+        ) from exc
+
+
 def capture(config, timeout, decode_rgb, consume=None):
     import rospy
     from sensor_msgs.msg import Image, JointState
 
+    require_ros_master()
     rospy.init_node("retail_bpx_check", anonymous=True)
     buffer = Snapshot(config, decode_rgb)
     subscriptions = []
