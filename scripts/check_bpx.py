@@ -3,6 +3,8 @@
 import argparse
 import json
 import math
+import os
+import socket
 import sys
 import threading
 import time
@@ -129,6 +131,32 @@ def require_ros_master():
         ) from exc
 
 
+def read_bridge_status():
+    if not hasattr(os, "getuid") or not hasattr(socket, "AF_UNIX"):
+        raise RuntimeError("请在运行原 BPX 控制桥的 Linux 工控机执行 --bridge-status")
+    path = f"/tmp/openpi-bpx-control-{os.getuid()}.sock"
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+            client.settimeout(2.0)
+            client.connect(path)
+            client.sendall(b'{"command":"status"}\n')
+            with client.makefile("rb") as response:
+                payload = json.loads(response.readline(64 * 1024))
+    except (OSError, ValueError) as exc:
+        raise RuntimeError(f"无法读取 BPX 控制桥状态 {path}（{exc}）。请查看原控制台的 OpenPI 策略控制桥是否运行。") from exc
+    if not isinstance(payload, dict) or not payload.get("ok") or not isinstance(payload.get("status"), dict):
+        raise RuntimeError("BPX 控制桥未返回有效状态")
+    status = payload["status"]
+    report = {key: status.get(key) for key in (
+        "mode", "server", "network_connected", "network_error", "fault", "command_conflicts", "publisher_check_error",
+    )}
+    sensors = status.get("sensors") or {}
+    report["sensors"] = {key: sensors.get(key) for key in (
+        "ready", "missing", "stale", "eyou_required", "image_skew_sec", "feedback_skew_sec",
+    )}
+    return report
+
+
 def capture(config, timeout, decode_rgb, consume=None):
     import rospy
     from sensor_msgs.msg import Image, JointState
@@ -244,14 +272,18 @@ def main():
     parser.add_argument("--timeout", type=float, default=10.0)
     parser.add_argument("--infer", choices=tuple(PROMPTS))
     parser.add_argument("--arm", choices=ARMS)
-    parser.add_argument("--monitor", action="store_true", help="持续向零售管理页发送预览，指定 --infer 时额外执行一次只读推理")
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--monitor", action="store_true", help="持续向零售管理页发送预览，指定 --infer 时额外执行一次只读推理")
+    modes.add_argument("--bridge-status", action="store_true", help="只读查看原 BPX 控制台的网络和传感器状态")
     args = parser.parse_args()
+    if args.bridge_status and (args.infer or args.arm):
+        parser.error("--bridge-status 单独运行")
     if bool(args.infer) != bool(args.arm):
         parser.error("单次推理需要同时指定 --infer 商品ID 和 --arm left/right")
     if not math.isfinite(args.timeout) or args.timeout <= 0:
         parser.error("传感器等待时间须为有限正数")
     try:
-        report = check(args)
+        report = read_bridge_status() if args.bridge_status else check(args)
         if report is not None:
             print(json.dumps(report, ensure_ascii=False, indent=2))
     except Exception as exc:

@@ -56,6 +56,12 @@
 
     /usr/bin/python3 scripts/check_bpx.py --monitor --infer chips_blue --arm left
 
+原 BPX 控制台持续显示 `WAITING` 时，可以直接读取已有控制桥的状态。以启动桥的工控机用户执行，无需启动新的 ROS 节点。
+
+    /usr/bin/python3 scripts/check_bpx.py --bridge-status
+
+`network_connected: true` 表示桥已完成 OpenPI 握手和元数据读取。桥仍在等待时，根据 `sensors.missing`、`sensors.stale` 和两项 `skew_sec` 检查相机或关节反馈。若网络未连接，核对输出的 `server` 是否为 `192.168.50.227:23789`，并查看 `network_error`。原桥从 `~/ROS/openpi_bpx_ros1/config/bpx_policy.json` 读取部署配置，零售工控机配置里的修改不会传给原桥。
+
 ## 一代 TRACER 底盘独立检查
 
 在已运行的 ROS1 系统上，从独立终端检查现有话题和状态。使用 --seconds 0 仅查询 ROS 图，默认再采样 3 秒 /tracer_status。脚本不启动底盘驱动，不切换控制模式，不发布 /cmd_vel，也不向订单流程授予移动许可。
