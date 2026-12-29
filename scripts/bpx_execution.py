@@ -26,6 +26,7 @@ ARM_COMMAND_NAMES = {
 }
 FIRST_GRIPPER = 19
 MAX_ACTION_AGE = 1.2
+STALE_CHUNK_REASON = "丢弃已过期的 π0.5 动作块，等待重新推理"
 WATCHDOG_AGE = 1.0
 FEETECH_VALID_TOPIC = "/feetech_feedback_valid_mask"
 FEETECH_COMPLETE_MASK = (1 << 10) - 1
@@ -85,14 +86,11 @@ def make_bridge(stock):
             report["waist_command_isolated"] = self.arm_only_receivers
             return report
 
-        def read(self):
+        def read_previews(self):
             with self.lock:
                 now = time.monotonic()
-                frames = {key: self.images[key] for key in stock.IMAGE_KEYS
-                          if now - self.image_times.get(key, float("-inf")) <= self.sensor_timeout_sec}
-            if len(frames) != len(stock.IMAGE_KEYS):
-                raise RuntimeError("等待三路相机")
-            return frames
+                return {key: value for key, value in self.images.items()
+                        if now - self.image_times[key] <= self.sensor_timeout_sec}
 
         def status_locked(self):
             report = super().status_locked()
@@ -226,6 +224,7 @@ def make_bridge(stock):
                 self.trial = {"id": order["task_id"], "prompt": order["prompt"], "permit": permit,
                               "motors": motors, "policy_metadata": policy_metadata,
                               "waist": measured[:3].copy(), "last": None, "sent": 0, "active": False,
+                              "hold_since": None, "hold_target": None,
                               "waist_measured": "eyou" in self.feedback_times,
                               "inference_baseline": self.inference_count}
                 self.outcome = {}
@@ -256,7 +255,7 @@ def make_bridge(stock):
                             self._finish_locked(result.get("error") or "BPX 拒绝启用策略")
                         else:
                             self.trial["active"] = True
-                            self.trial["first_action_deadline"] = now + float(self.config["inference_timeout_sec"])
+                            self.trial["hold_since"] = now
                 return self._snapshot()
 
         def _snapshot(self):
@@ -265,13 +264,13 @@ def make_bridge(stock):
             trial = self.trial
             return {"stage": "pick" if trial["active"] else "pose", "sent": trial["sent"],
                     "inferences": self.inference_count - trial["inference_baseline"],
-                    "inference_ms": self.last_inference_ms}
+                    "inference_ms": self.last_inference_ms, "holding": trial["hold_since"] is not None}
 
-        def stop(self, reason, success=False):
+        def stop(self, reason, success=False, *, fault=False):
             with self.lock:
                 self._enforce(time.monotonic())
                 if self.trial is not None:
-                    self._finish_locked(reason, success and self.trial["sent"] > 0)
+                    self._finish_locked(reason, success and self.trial["sent"] > 0, fault=fault)
                 return self._snapshot()
 
         def _enforce(self, now):
@@ -281,8 +280,9 @@ def make_bridge(stock):
             reason = self._guard_reason(now)
             if now >= trial["permit"]:
                 reason = "零售订单通信授权过期"
-            elif trial["active"] and not trial["sent"] and now >= trial["first_action_deadline"]:
-                reason = "等待首个 π0.5 动作块超时"
+            elif (trial["hold_since"] is not None
+                  and now - trial["hold_since"] >= float(self.config["inference_timeout_sec"])):
+                reason = "保持期间等待新 π0.5 动作块超时"
             if reason:
                 self._finish_locked(reason)
 
@@ -301,9 +301,9 @@ def make_bridge(stock):
                 return False
             return super()._disable_locked(reason, fault)
 
-        def _finish_locked(self, reason, success=False):
+        def _finish_locked(self, reason, success=False, *, fault=True):
             trial, self.trial = self.trial, None
-            super()._disable_locked(reason, fault=not success)
+            super()._disable_locked(reason, fault=fault and not success)
             self.outcome = {"stage": "stopped", "reason": reason, "success": False, "sent": trial["sent"],
                             "inferences": self.inference_count - trial["inference_baseline"], "hold_sent": False,
                             "inference_ms": self.last_inference_ms}
@@ -316,19 +316,24 @@ def make_bridge(stock):
             if ((self.topics["command"] == RETAIL_COMMAND_TOPIC or not trial["waist_measured"])
                     and (connections != 2 or not self.arm_only_receivers)):
                 return
-            hold = last.copy()
+            try:
+                super()._publish_command(self._hold_target(trial, now))
+            except Exception as exc:
+                self.outcome["reason"] += f"；保持命令发布失败：{exc}"
+            else:
+                self.outcome.update(hold_sent=True, success=success)
+
+        def _hold_target(self, trial, now):
+            if trial["hold_target"] is not None:
+                return trial["hold_target"]
+            hold = trial["last"].copy()
             if (not self._feetech_reason(now) and
                     all(now - self.feedback_times.get(key, float("-inf")) <= self.sensor_timeout_sec
                         for key in ("damiao", "feetech"))):
                 measured = self._measured()
                 indices = trial["motors"][:-1] if trial["active"] else list(range(3, FIRST_GRIPPER))
                 hold[indices] = np.clip(measured[indices], mapping.HARDWARE_LOWER[indices], mapping.HARDWARE_UPPER[indices])
-            try:
-                super()._publish_command(hold)
-            except Exception as exc:
-                self.outcome["reason"] += f"；保持命令发布失败：{exc}"
-            else:
-                self.outcome.update(hold_sent=True, success=success)
+            return hold
 
         def _publish_command(self, command):
             now = time.monotonic()
@@ -340,13 +345,19 @@ def make_bridge(stock):
                 target = command.copy()
                 target[:3] = trial["waist"]
             else:
-                if not self.enabled or not trial["active"] or self.active_chunk is None:
+                if not self.enabled or not trial["active"]:
                     return
-                if (self.last_chunk_time is None or now - self.last_chunk_time > MAX_ACTION_AGE
-                        or self.last_observation_to_action_ms is None
-                        or self.last_observation_to_action_ms > MAX_ACTION_AGE * 1000
-                        or self.transient_hold_reason):
-                    self._finish_locked("π0.5 动作块已过期或供给中断")
+                if not self.transient_hold_reason and self.active_chunk is not None:
+                    if (self.last_chunk_time is None or now - self.last_chunk_time > MAX_ACTION_AGE
+                            or self.last_observation_to_action_ms is None
+                            or self.last_observation_to_action_ms > MAX_ACTION_AGE * 1000):
+                        super()._suspend_policy_locked(STALE_CHUNK_REASON)
+                if self.transient_hold_reason or self.active_chunk is None:
+                    if trial["hold_since"] is None:
+                        trial["hold_since"] = now
+                    trial["hold_target"] = self._hold_target(trial, now)
+                    super()._publish_command(trial["hold_target"])
+                    trial["last"] = trial["hold_target"]
                     return
                 previous = trial["last"]
                 target = previous.copy()
@@ -369,6 +380,8 @@ def make_bridge(stock):
             super()._publish_command(target)
             trial["last"] = target
             if trial["active"]:
+                trial["hold_since"] = None
+                trial["hold_target"] = None
                 trial["sent"] += 1
 
     return RetailBridge
@@ -380,7 +393,7 @@ class PickOrders(InferenceOrders):
     waiting_message = "等待管理员启动策略控制"
     start_phase = "BPX_START_POSE"
     start_message = "已确认，准备执行 BPX 双臂回位"
-    stop_actions = dict(InferenceOrders.stop_actions, stop_bpx_pick="管理员已停止控制")
+    stop_actions = dict(InferenceOrders.stop_actions, cancel="管理员已停止控制", stop_bpx_pick="管理员已停止控制")
 
     def __init__(self, bridge, timeout):
         super().__init__(bridge, None, timeout)
@@ -405,7 +418,7 @@ class PickOrders(InferenceOrders):
 
     def fail_active(self, message, phase="FAILED"):
         if self.report and self.report["phase"] not in TERMINAL and self.started:
-            state = self.bridge.stop(message)
+            state = self.bridge.stop(message, fault=phase != "CANCELLED")
             self._update_metrics(state)
             if state.get("hold_sent") is False:
                 message += "；请现场核对机械臂保持状态"
@@ -445,7 +458,14 @@ class PickOrders(InferenceOrders):
             self._phase("VLA_PICK", f"双臂已回位，正在执行{ARM_LABELS[self.order['arm']]}策略")
         if state["sent"] and not self.report.get("wait"):
             self._gate("confirm_pick", "确认商品已抓稳。确认后停止策略并保持夹爪当前目标。")
-            self._phase("VLA_PICK", f"正在执行{ARM_LABELS[self.order['arm']]}抓取")
+            self.report["sequence"] += 1
+        if state["stage"] == "pick":
+            if state["holding"]:
+                message = "保持当前姿态，等待新的 π0.5 动作块"
+            else:
+                message = f"正在执行{ARM_LABELS[self.order['arm']]}抓取"
+            if self.report["message"] != message:
+                self._phase("VLA_PICK", message)
         for control in controls:
             if self._match(control):
                 self._ack(control)

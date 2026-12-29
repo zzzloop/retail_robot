@@ -106,7 +106,8 @@ class InferenceOrders:
                 self.future = None
             if reply.get("assignment") and self.future is None:
                 self._accept(reply["assignment"])
-            return
+            else:
+                return
         phase = self.report["phase"]
         if phase in TERMINAL:
             return

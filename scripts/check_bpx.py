@@ -93,6 +93,12 @@ class Snapshot:
             self.reasons.pop(key, None)
             self.samples[key] = (now, value)
 
+    def read_previews(self):
+        with self.lock:
+            now = time.monotonic()
+            return {key: value for key, (observed, value) in self.samples.items()
+                    if key in CAMERAS and now - observed <= self.config["sensor_timeout_sec"]}
+
     def read(self):
         with self.lock:
             samples = self.samples.copy()

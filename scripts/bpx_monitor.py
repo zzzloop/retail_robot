@@ -1,4 +1,4 @@
-"""Send read-only ROS camera previews via the existing IPC heartbeat endpoint."""
+"""Synchronize BPX orders and upload read-only camera previews."""
 
 import base64
 import json
@@ -10,26 +10,51 @@ from urllib.request import ProxyHandler, Request, build_opener
 
 
 VIEWS = {"left_eye": "head", "left_wrist": "left_wrist", "right_wrist": "right_wrist"}
+PREVIEW_INTERVAL = 1 / 8
 
 
 def encode_previews(samples):
     import cv2
 
     previews = {}
-    for key, name in VIEWS.items():
+    for key in samples.keys() & VIEWS.keys():
         bgr = cv2.resize(samples[key][:, :, ::-1], (320, 180), interpolation=cv2.INTER_AREA)
         ok, jpeg = cv2.imencode(".jpg", bgr, [cv2.IMWRITE_JPEG_QUALITY, 65])
         if not ok or jpeg.nbytes > 200_000:
             raise ValueError(f"{key} 预览编码失败")
-        previews[name] = base64.b64encode(jpeg.tobytes()).decode("ascii")
+        previews[VIEWS[key]] = base64.b64encode(jpeg.tobytes()).decode("ascii")
     return previews
+
+
+def upload_previews(read_frames, endpoint, headers, worker_id, shutdown):
+    opener = build_opener(ProxyHandler({}))
+    last_frames = {}
+    last_error = None
+    while not shutdown.is_set():
+        started = time.monotonic()
+        try:
+            frames = read_frames()
+            if frames.keys() != last_frames.keys() or any(frames[key] is not last_frames[key] for key in frames):
+                packet = {"worker_id": worker_id, "previews": encode_previews(frames)}
+                request = Request(endpoint, data=json.dumps(packet).encode("utf-8"), headers=headers, method="POST")
+                with opener.open(request, timeout=0.5):
+                    pass
+                last_frames = frames
+                last_error = None
+        except (OSError, ValueError, RuntimeError) as exc:
+            if str(exc) != last_error:
+                print(f"相机预览上传失败：{exc}", flush=True)
+                last_error = str(exc)
+            shutdown.wait(0.25)
+        shutdown.wait(max(0, PREVIEW_INTERVAL - (time.monotonic() - started)))
 
 
 def monitor(buffer, config, infer_once=None, order_mode=False, orders=None):
     import rospy
     from bpx_orders import InferenceOrders
 
-    endpoint = config["server_url"].rstrip("/") + "/api/robot/sync"
+    base_url = config["server_url"].rstrip("/")
+    endpoint = base_url + "/api/robot/sync"
     headers = {"Content-Type": "application/json"}
     if config.get("robot_auth", "token") == "token":
         token = os.getenv("RETAIL_ROBOT_TOKEN") or config.get("robot_token")
@@ -65,7 +90,12 @@ def monitor(buffer, config, infer_once=None, order_mode=False, orders=None):
     worker = threading.Thread(target=verify, daemon=True) if infer_once and not orders else None
     if worker:
         worker.start()
-    last_preview = -float("inf")
+    preview_shutdown = threading.Event()
+    preview_worker = threading.Thread(
+        target=upload_previews,
+        args=(buffer.read_previews, base_url + "/api/robot/previews", headers, packet["worker_id"], preview_shutdown),
+        name="bpx-previews", daemon=True,
+    )
     last_error = None
     online = False
     last_sync = None
@@ -83,11 +113,6 @@ def monitor(buffer, config, infer_once=None, order_mode=False, orders=None):
                 if mode == "bpx_pick" and detail != last_detail and now - detail_shown_at >= 5:
                     print(f"{label} · {detail}", flush=True)
                     last_detail, detail_shown_at = detail, now
-            if now - last_preview >= 1.2:
-                try:
-                    payload["previews"] = encode_previews(buffer.read())
-                except (RuntimeError, ValueError) as exc:
-                    payload.update(previews={}, detail=f"{label} · {exc}")
             try:
                 reply = sync(payload)
                 if orders:
@@ -100,19 +125,20 @@ def monitor(buffer, config, infer_once=None, order_mode=False, orders=None):
                 if orders:
                     orders.fail_active("零售订单同步失败，结束本次任务")
                 if str(exc) != last_error:
-                    print(f"预览上报失败：{exc}。请确认当前没有其他零售工控机进程。", flush=True)
+                    print(f"工控机状态同步失败：{exc}", flush=True)
                 last_error = str(exc)
                 online = False
             else:
                 last_sync = now
                 last_error = None
-                if "previews" in payload:
-                    last_preview = now
                 if not online:
+                    if preview_worker.ident is None:
+                        preview_worker.start()
                     print(f"{label}已连入 {endpoint}，在零售管理页查看", flush=True)
                 online = True
             time.sleep(min(0.25, config["poll_seconds"]) if mode == "bpx_pick" else 0.35)
     finally:
+        preview_shutdown.set()
         if orders:
             orders.fail_active("工控机已结束当前订单进程", "CANCELLED")
             if orders.report and online:
@@ -124,3 +150,5 @@ def monitor(buffer, config, infer_once=None, order_mode=False, orders=None):
         # The BPX socket is closed by check_bpx after the single request finishes or times out.
         if worker:
             worker.join()
+        if preview_worker.ident is not None:
+            preview_worker.join(timeout=1.0)
