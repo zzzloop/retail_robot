@@ -150,10 +150,11 @@ def read_bridge_status():
     status = payload["status"]
     report = {key: status.get(key) for key in (
         "mode", "server", "network_connected", "network_error", "fault", "command_conflicts", "publisher_check_error",
+        "retail_wait_reason",
     )}
     sensors = status.get("sensors") or {}
     report["sensors"] = {key: sensors.get(key) for key in (
-        "ready", "missing", "stale", "eyou_required", "image_skew_sec", "feedback_skew_sec",
+        "ready", "missing", "stale", "eyou_required", "image_skew_sec", "feedback_skew_sec", "feetech_mask",
     )}
     return report
 

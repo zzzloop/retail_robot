@@ -85,6 +85,8 @@
 
 整套启动终端的 Ctrl+C 会依次停止策略桥、驱动及相机。先结束订单，再现场支撑机械臂后退出整套进程。软件取消订单时驱动保持运行。
 
+实机接单同时检查腰部保持条件和 Feetech 驱动的 `/feetech_feedback_valid_mask`。`1023` 表示该批十路舵机反馈全部有效。驱动读取失败时可能继续发布上次位置，因此只有关节话题在线不足以确认反馈有效。管理员页「当前任务」下方和 `check_bpx.py --bridge-status` 会显示接单受阻原因。驱动已在安全条件下运行时可用 `timeout 3s rostopic echo -n 12 /feetech_feedback_valid_mask` 查看近期反馈，不会发布电机指令。
+
 ## 一代 TRACER 底盘独立检查
 
 在已运行的 ROS1 系统上，从独立终端检查现有话题和状态。使用 --seconds 0 仅查询 ROS 图，默认再采样 3 秒 /tracer_status。脚本不启动底盘驱动，不切换控制模式，不发布 /cmd_vel，也不向订单流程授予移动许可。

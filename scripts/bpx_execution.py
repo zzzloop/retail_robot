@@ -25,10 +25,15 @@ MAX_GRASP_SECONDS = 20.0
 MAX_POSE_SECONDS = 45.0
 MAX_ACTION_AGE = 1.2
 WATCHDOG_AGE = 1.0
+FEETECH_VALID_TOPIC = "/feetech_feedback_valid_mask"
+FEETECH_COMPLETE_MASK = (1 << 10) - 1
+FEETECH_MAX_AGE = 0.15
 
 
 def make_bridge(stock):
     """Keep BPX's feedback, pose planner, OpenPI client and command publisher."""
+    from std_msgs.msg import UInt16
+
     np = stock.np
     mapping = stock.bpx_mapping
 
@@ -37,11 +42,41 @@ def make_bridge(stock):
             self.waist_secured = waist_secured
             self.owner_pid = int(os.getenv("RETAIL_BPX_OWNER_PID", "0"))
             self.graph_at = 0.0
+            self.feetech_mask = None
+            self.feetech_complete_at = -float("inf")
             self.trial = None
             self.used = False
             self.outcome = {}
             super().__init__(config)
+            self.subscribers.append(stock.rospy.Subscriber(
+                FEETECH_VALID_TOPIC, UInt16, self._on_feetech_mask, queue_size=1,
+            ))
             threading.Thread(target=self._watch_lease, name="retail-lease", daemon=True).start()
+
+        def _on_feetech_mask(self, message):
+            now = time.monotonic()
+            with self.lock:
+                self.feetech_mask = message.data & FEETECH_COMPLETE_MASK
+                if self.feetech_mask == FEETECH_COMPLETE_MASK:
+                    self.feetech_complete_at = now
+
+        def _feetech_reason(self, now):
+            if self.feetech_mask is None:
+                return "等待 Feetech 有效反馈 /feetech_feedback_valid_mask"
+            if now - self.feetech_complete_at > min(FEETECH_MAX_AGE, self.sensor_timeout_sec):
+                valid = bin(self.feetech_mask).count("1")
+                return f"Feetech 完整反馈缺失或超时（最近一帧 {valid}/10 路有效）"
+            return ""
+
+        def _sensor_report_locked(self, now=None):
+            now = time.monotonic() if now is None else now
+            report = super()._sensor_report_locked(now)
+            reason = self._feetech_reason(now)
+            if reason:
+                report["ready"] = False
+                report["stale"].append("feetech_valid_mask")
+            report["feetech_mask"] = self.feetech_mask
+            return report
 
         def read(self):
             with self.lock:
@@ -54,7 +89,7 @@ def make_bridge(stock):
 
         def status_locked(self):
             report = super().status_locked()
-            report.update(can_enable=False, can_start_pose=False)
+            report.update(can_enable=False, can_start_pose=False, retail_wait_reason=self.readiness())
             return report
 
         def set_start_pose(self):
@@ -79,10 +114,18 @@ def make_bridge(stock):
                     conflicts = sorted(set(publishers.get(topic, [])) - {own})
                     error = "/cmd_vel 存在发布者，请隔离底盘控制" if publishers.get("/cmd_vel") else ""
                     consumers = set(dict(subscribed).get(topic, []))
+                    eyou_topic = stock.rospy.resolve_name(self.topics["feedback_eyou"])
+                    if self.waist_secured and not error and (
+                            publishers.get(eyou_topic) or any(node.endswith("/eyou_motor_node") for node in consumers)):
+                        error = "腰部机械固定模式检测到 Eyou 驱动，需现场确认腰部隔离"
                     for key in ("feedback_damiao", "feedback_feetech"):
                         nodes = set(publishers.get(stock.rospy.resolve_name(self.topics[key]), []))
                         if not error and (len(nodes) != 1 or not nodes <= consumers):
                             error = f"{key} 的驱动未同时发布反馈并订阅电机命令"
+                    mask_nodes = set(publishers.get(FEETECH_VALID_TOPIC, []))
+                    feetech_nodes = set(publishers.get(stock.rospy.resolve_name(self.topics["feedback_feetech"]), []))
+                    if not error and mask_nodes and mask_nodes != feetech_nodes:
+                        error = "Feetech 有效反馈掩码与关节反馈来自不同的 ROS 节点"
                     checked_at = time.monotonic()
                 except Exception as exc:
                     conflicts, error, checked_at = [], str(exc), 0.0
@@ -101,22 +144,30 @@ def make_bridge(stock):
         def _guard_reason(self, now):
             if self.owner_pid and os.getppid() != self.owner_pid:
                 return "零售硬件启动进程已退出"
-            if self.publisher_check_error or self.command_conflicts or now - self.graph_at >= WATCHDOG_AGE:
+            if self.publisher_check_error:
+                return self.publisher_check_error
+            if self.command_conflicts or now - self.graph_at >= WATCHDOG_AGE:
                 return "ROS 电机命令独占检查未通过或底盘发布者存在"
             if self.command_publisher.get_num_connections() < 2:
                 return "Damiao / Feetech 电机订阅未就绪"
             if not self.network_connected or not self.client.connected:
                 return "OpenPI 连接中断"
-            if not self._sensor_report_locked(now)["ready"]:
-                return "相机或关节反馈不齐或超时"
             eyou_time = self.feedback_times.get("eyou")
+            waist_reason = ""
             if eyou_time is not None and now - eyou_time > self.sensor_timeout_sec:
-                return "Eyou 腰部反馈已过期"
-            if eyou_time is None and not self.waist_secured:
-                return "缺少 Eyou 腰部反馈"
-            if (self.trial is not None and eyou_time is not None
+                waist_reason = "Eyou 腰部反馈已过期"
+            elif eyou_time is None and not self.waist_secured:
+                waist_reason = "缺少 Eyou 腰部反馈"
+            elif (self.trial is not None and eyou_time is not None
                     and np.any(np.abs(self.feedback["eyou"] - self.trial["waist"]) > stock.START_POSE_TRACKING_WINDOW_RAD)):
-                return "Eyou 腰部偏离保持姿态"
+                waist_reason = "Eyou 腰部偏离保持姿态"
+            feetech_reason = self._feetech_reason(now)
+            if waist_reason or feetech_reason:
+                return "，".join(filter(None, (waist_reason, feetech_reason)))
+            report = self._sensor_report_locked(now)
+            if not report["ready"]:
+                keys = report["missing"] + report["stale"]
+                return "缺失或超时：" + ", ".join(keys) if keys else "三路画面或关节反馈不同步"
             return ""
 
         def readiness(self):
@@ -238,8 +289,9 @@ def make_bridge(stock):
                     or now - self.graph_at >= WATCHDOG_AGE or self.command_publisher.get_num_connections() < 2):
                 return
             hold = last.copy()
-            if all(now - self.feedback_times.get(key, float("-inf")) <= self.sensor_timeout_sec
-                   for key in ("damiao", "feetech")):
+            if (not self._feetech_reason(now) and
+                    all(now - self.feedback_times.get(key, float("-inf")) <= self.sensor_timeout_sec
+                        for key in ("damiao", "feetech"))):
                 measured = self._measured()
                 indices = LEFT_ARM if trial["active"] else list(range(3, GRIPPERS[0]))
                 hold[indices] = np.clip(measured[indices], mapping.HARDWARE_LOWER[indices], mapping.HARDWARE_UPPER[indices])
