@@ -75,7 +75,7 @@
 
 在实验室现场固定底盘并隔离底盘驱动，清空机械臂活动范围，确认硬件急停可用。若原控制台显示「全部任务已停止」、运行数为 0，保持其待机即可。结束原先运行的零售只读监看或模拟订单进程。在工控机项目目录运行独立启动入口。
 
-    sudo /usr/bin/python3 scripts/start_bpx_retail.py --base-secured
+    sudo /usr/bin/python3 scripts/start_bpx_retail.py --base-secured --bench-pick
 
 该命令使用现有的 `~/ROS/humanoid_control_ws` 和 `~/ROS/tele_ws` 下的 ROS 驱动和相机包。它检查旧驱动和 `/cmd_vel` 的占用，再启动 ROS master、三路相机、达妙 CAN、小臂与大臂驱动，最后启动本项目的策略桥。只配置已识别的达妙 CAN 接口。系统提示 sudo 时用工控机本地账号认证。现场普通用户的系统 Python 继续使用已经用于只读推理的 PyYAML、NumPy、OpenCV、MessagePack 和 websockets 环境。
 
@@ -87,19 +87,18 @@
 
 ### 抓取与放置分段调试
 
-先更新两端。工控机使用下列命令，底盘驱动仍需隔离。每次在货架或前台启动策略前，现场把底盘停稳并固定。
+先更新两端。启动器默认进入分段调试，终端和管理员页都显示「手动移动 · 分段调试」。底盘驱动仍需隔离，每次在货架或前台启动策略前，现场把底盘停稳并固定。
 
-    sudo /usr/bin/python3 scripts/start_bpx_retail.py --base-secured --manual-delivery
+    sudo /usr/bin/python3 scripts/start_bpx_retail.py --base-secured
 
 1. 顾客下单后，在管理员页点「确认接单」。手动推到货架，停稳后点「已到货架，开始抓取」。
 2. BPX 先回位，再调用订单指定的左臂或右臂。实测夹爪比观察到的最大开口收拢至少 0.10 rad，手臂离开起始姿态至少 0.08 rad，且执行臂和夹爪的实测及命令窗口在连续 1.5 秒内稳定时，桥截断抓取策略并保持姿态。也可用「人工确认抓稳并保持」。
 3. 等页面进入持物保持，现场看清物品确实夹稳，再手推回前台。停稳后点「已回前台，开始放置」。桥从持物姿态采集新观测，用同一个检查点和同一只手臂执行放置。
 4. 确认物品稳定放在桌面上后点「确认已放稳，结束订单」。全过程可用「停止控制」结束当前单。
 
-放置示教请保留如下英文标签，左右臂各录。抓取示教末尾保留夹爪和关节稳定的持物段。稳定判定使用关节和夹爪位置，物品是否夹稳由现场确认。初始阈值需结合两臂台架数据复核。
+左右臂都录放置示教，使用同一条英文标签。执行时沿用订单实际抓取的手臂。抓取示教末尾保留夹爪和关节稳定的持物段。稳定判定使用关节和夹爪位置，物品是否夹稳由现场确认。初始阈值需结合两臂台架数据复核。
 
-    Place the object held in your left gripper on the table.
-    Place the object held in your right gripper on the table.
+    Place the object you are holding on the table.
 
 每次人工到位确认默认可等 180 秒。抓取及放置各自使用 `pick.timeout_seconds`（默认 45 秒）。持物期间持续发布保持目标，订单心跳、关节反馈或控制权失效时停止当前试验。
 

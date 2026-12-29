@@ -186,7 +186,11 @@ class Startup:
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--base-secured", action="store_true", help="现场已固定并隔离底盘驱动")
-    parser.add_argument("--manual-delivery", action="store_true", help="分段调试，手动推行并在货架和前台停稳后确认")
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--manual-delivery", dest="manual_delivery", action="store_true",
+                       help="分段调试（默认），手动推行并在货架和前台停稳后确认")
+    modes.add_argument("--bench-pick", dest="manual_delivery", action="store_false", help="固定台架，仅验证单臂抓取")
+    parser.set_defaults(manual_delivery=True)
     parser.add_argument("--waist-secured", action="store_true", help="Eyou 未上电且腰部已固定在 BPX 配置姿态")
     parser.add_argument("--ros-root", type=Path, help="机器人 ROS 工作区的上级目录，默认为操作员的 ~/ROS")
     parser.add_argument("--config", type=Path, default=ROOT / "config.lan.yaml")
@@ -217,13 +221,14 @@ def main():
             execution.append("--manual-delivery")
         if args.policy_config:
             execution += ["--policy-config", str(args.policy_config.resolve())]
+        mode_label = "手动移动 · 分段调试" if args.manual_delivery else "固定台架"
         stack = Startup(operator)
         stack.check_execution(control_setup, execution)
         motor_launch = ["roslaunch", "--log", str(ROOT / "bpx/config/retail_motors.launch"),
                         "command_topic:=" + RETAIL_COMMAND_TOPIC]
         if args.check:
             require_idle()
-            say(f"检查通过。达妙 CAN 接口 {damiao_can(args.damiao_can)}")
+            say(f"检查通过。运行模式 {mode_label}，达妙 CAN 接口 {damiao_can(args.damiao_can)}")
             return
 
         with open("/run/lock/retail-bpx-startup.lock", "a") as lock:
@@ -251,6 +256,7 @@ def main():
                              [*motor_launch, "feetech:=false", "servo_port:=" + interface], root=True)
                 stack.wait_for(lambda state: MOTORS <= set(dict(state[0])), "双臂驱动反馈")
                 stack.launch("零售策略桥", control_setup, execution)
+                say(f"运行模式 {mode_label}")
                 say("在零售管理员页确认订单。离开前先结束订单并支撑机械臂，再按 Ctrl+C 停止驱动。")
                 while not stack.stopping:
                     stack.check_processes()

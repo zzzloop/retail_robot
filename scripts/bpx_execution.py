@@ -16,7 +16,7 @@ sys.path.insert(0, str(ROOT))
 from bpx_monitor import monitor
 from bpx_orders import InferenceOrders, TERMINAL, timestamp
 from check_bpx import ARM_MOTORS, require_ros_master
-from vla.client import PLACE_PROMPTS
+from vla.client import PLACE_PROMPT
 
 
 ARM_LABELS = {"left": "左臂", "right": "右臂"}
@@ -589,8 +589,8 @@ class DeliveryOrders(PickOrders):
 
     def validate_order(self, order):
         super().validate_order(order)
-        if order.get("place_prompt") != PLACE_PROMPTS[order["arm"]]:
-            raise ValueError("订单放置指令与执行臂不匹配")
+        if order.get("place_prompt") != PLACE_PROMPT:
+            raise ValueError("订单放置指令与配置的放置标签不一致，请核对服务端和工控机版本")
 
     def confirmation_text(self, order):
         return f"接单后请手动移至货架。执行臂为{ARM_LABELS[order['arm']]}。"

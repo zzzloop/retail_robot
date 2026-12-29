@@ -12,7 +12,7 @@ TARGETS = {
 }
 PROMPTS = {product: {arm: f"Pick up {target} with your {arm} arm." for arm in ARMS}
            for product, target in TARGETS.items()}
-PLACE_PROMPTS = {arm: f"Place the object held in your {arm} gripper on the table." for arm in ARMS}
+PLACE_PROMPT = "Place the object you are holding on the table."
 
 
 def validate_prompt(product_id, arm, prompt):
