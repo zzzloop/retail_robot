@@ -1,4 +1,4 @@
-server_url: "http://127.0.0.1:8080"
+server_url: "http://127.0.0.1:28641"
 robot_token: "local-demo-robot"
 poll_seconds: 0.25
 request_timeout_seconds: 1.0
@@ -35,7 +35,7 @@ pick:
 
 vla:
   host: "127.0.0.1"
-  port: 8000
+  port: 28643
   scheme: "ws"
   api_key_env: "RETAIL_OPENPI_API_KEY"
   checkpoint_config: null     # 部署记录：须与 OpenPI 服务实际启动配置一致。

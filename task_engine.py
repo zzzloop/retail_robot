@@ -251,6 +251,7 @@ class TaskEngine:
                 remaining = deadline - monotonic()
                 if remaining <= 0:
                     raise TimeoutError("抓取确认超时")
+                observation_time = monotonic()
                 feedback = await self._pick_feedback(arm, images=True)
                 self._guard(gate)
                 started = perf_counter()
@@ -262,7 +263,7 @@ class TaskEngine:
                 finally:
                     self.report["inference_ms"].append(round((perf_counter() - started) * 1000, 2))
                     self._bump()
-                self.executor.load(session, actions, monotonic())
+                self.executor.load(session, actions, observation_time)
                 while self.executor.pending:
                     await self.executor.wait_for_step()
                     self._guard(gate)

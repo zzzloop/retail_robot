@@ -7,13 +7,37 @@
     python -m pip install -r requirements.txt
     python main.py
 
-默认连接 http://127.0.0.1:8080，使用模拟硬件、模拟导航和模拟 VLA。
+默认连接 http://127.0.0.1:28641，使用模拟硬件、模拟导航和模拟 VLA。
 
-在实验室工控机 192.168.50.120 上使用 config.lan.yaml。它将订单服务指向 192.168.50.227:8080，并把 OpenPI 推理地址预设为 192.168.50.227:8000。为两个进程设置相同的 RETAIL_ROBOT_TOKEN 后启动。
+在实验室工控机 192.168.50.120 上使用 config.lan.yaml。它将订单服务指向 192.168.50.227:28641，并把 OpenPI 推理地址预设为 192.168.50.227:28643。为两个进程设置相同的 RETAIL_ROBOT_TOKEN 后启动。
 
     python main.py --config config.lan.yaml
 
 局域网配置默认以模拟模式联调。接入实机时，可复制为 config.local.yaml 并通过 --config 指定，在副本中设置硬件、模型字段和动作参数。
+
+## 无线链路排查
+
+在工控机的项目目录运行以下命令。第一条只读检查通往服务器的网卡、驱动、频段、允许的 5 GHz 频率、信号和近期连接事件。第二条连续 105 秒记录服务器的可达性变化。
+
+    bash scripts/wifi_link.sh
+    bash scripts/wifi_link.sh watch
+
+如果无线省电处于开启状态，可以在设备空闲时执行 `bash scripts/wifi_link.sh power-test`。它会尝试临时关闭省电，测量 105 秒，退出时还原。只有测试确实改善链路时，才考虑用 `bash scripts/wifi_link.sh save-power-off` 保存到该网络配置，在下次连接时生效。保持现有 SSH 会话，脚本不会主动断开网卡。
+
+## 一代 BPX 只读检查
+
+这里使用已有 ROS1 Noetic 的 Python 环境，与订单进程的 Conda 环境分开。先确认 ROS 主节点、三路相机与关节反馈已在发布，在工控机新开一个 ROS 终端，进入 retail_robot 目录执行。
+
+    source ~/ROS/humanoid_control_ws/devel/setup.bash
+    /usr/bin/python3 scripts/check_bpx.py
+
+脚本默认读取 ~/ROS/openpi_bpx_ros1/config/bpx_policy.json，复用这套桥的图像解码器和关节映射。安装路径不同时用 --bridge-dir 指定。输出三路图像形状、23 维 qpos、夹爪反馈和腰部来源。腰部缺反馈时，只有既有桥允许使用配置姿态才会标记为 configured_frozen_position。对齐检查使用本机消息到达时间。
+
+启动零售用的 π0.5 WebSocket 服务后，可以用同一套传感器做一次真实推理。默认读取 config.lan.yaml 中的推理地址 192.168.50.227:28643，可通过 --config 指向本地副本。
+
+    /usr/bin/python3 scripts/check_bpx.py --infer chips_blue --arm left
+
+单次检查只订阅 ROS 反馈，验证预测的 30×23 动作块，计算 21 电机映射并检查所选手臂的限位。这个脚本没有电机发布器。底盘驻停、独占控制和持续夹持仍需要在真实控制器上验证。
 
 ## 导航和人工联调
 

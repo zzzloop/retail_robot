@@ -28,9 +28,9 @@ class ActionExecutor:
         self.pending.clear()
         self.expires_at = self.next_at = 0.0
 
-    def load(self, session_id, actions, received_at):
+    def load(self, session_id, actions, observation_time):
         self._require_session(session_id)
-        if received_at + self.max_age <= monotonic():
+        if observation_time + self.max_age <= monotonic():
             raise RuntimeError("拒绝过期动作块")
         if hasattr(actions, "tolist"):
             actions = actions.tolist()
@@ -42,7 +42,7 @@ class ActionExecutor:
             if any(isinstance(v, bool) or not isinstance(v, Real) or not isfinite(v) for v in action):
                 raise ValueError("动作包含无效数值")
         self.pending = deque(tuple(float(v) for v in a) for a in actions[:self.steps])
-        self.expires_at = received_at + self.max_age
+        self.expires_at = observation_time + self.max_age
 
     async def wait_for_step(self):
         remaining = self.next_at - monotonic()

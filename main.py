@@ -159,6 +159,7 @@ def main():
     parser.add_argument("--config", type=Path, default=ROOT / "config.yaml")
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    logging.getLogger("httpx").setLevel(logging.WARNING)
     try:
         config = prepare_config(yaml.safe_load(args.config.read_text(encoding="utf-8")))
         logging.info("工控机连接 %s，导航 %s，硬件 %s，VLA %s",

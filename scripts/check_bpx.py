@@ -1,0 +1,185 @@
+"""Read BPX ROS1 sensors and optionally request one OpenPI chunk. Never publish commands."""
+
+import argparse
+import json
+import math
+import sys
+import threading
+import time
+from pathlib import Path
+
+import yaml
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+
+from vla.client import ARMS, PROMPTS, validate_prompt
+
+
+CAMERAS = ("left_eye", "left_wrist", "right_wrist")
+JOINTS = {"eyou": 3, "damiao": 8, "feetech": 10}
+SHAPE = (360, 640, 3)
+
+
+class Snapshot:
+    def __init__(self, config, decode_rgb):
+        self.config = config
+        self.decode_rgb = decode_rgb
+        self.lock = threading.Lock()
+        self.samples = {}
+        self.reasons = {}
+        self.feedback_keys = ("eyou", "damiao", "feetech") if config["require_eyou_feedback"] else ("damiao", "feetech")
+
+    def receive(self, message, key):
+        now = time.monotonic()
+        try:
+            if key in CAMERAS:
+                value = self.decode_rgb(message, SHAPE)
+            else:
+                value = tuple(message.position)
+                if len(value) != JOINTS[key] or not all(math.isfinite(q) for q in value):
+                    raise ValueError("关节反馈数量或数值无效")
+        except (ValueError, TypeError, AttributeError) as exc:
+            with self.lock:
+                self.reasons[key] = str(exc)
+                self.samples.pop(key, None)
+            return
+        with self.lock:
+            self.reasons.pop(key, None)
+            self.samples[key] = (now, value)
+
+    def read(self):
+        with self.lock:
+            samples = self.samples.copy()
+            reasons = self.reasons.copy()
+        now = time.monotonic()
+        fresh = {k: v for k, v in samples.items() if now - v[0] <= self.config["sensor_timeout_sec"]}
+        missing = [key for key in CAMERAS + self.feedback_keys if key not in fresh]
+        if missing:
+            raise RuntimeError("缺失或过期：" + ", ".join(missing) + (" " + str(reasons) if reasons else ""))
+        for keys, limit in ((CAMERAS, "max_image_skew_sec"), (self.feedback_keys, "max_feedback_skew_sec")):
+            times = [fresh[key][0] for key in keys]
+            if max(times) - min(times) > self.config[limit]:
+                raise RuntimeError("数据到达时间差超过 " + limit)
+        return {key: sample[1] for key, sample in fresh.items()}
+
+
+def capture(config, timeout, decode_rgb):
+    import rospy
+    from sensor_msgs.msg import Image, JointState
+
+    rospy.init_node("retail_bpx_check", anonymous=True)
+    buffer = Snapshot(config, decode_rgb)
+    subscriptions = []
+    deadline = time.monotonic() + timeout
+    try:
+        for key in (*CAMERAS, *JOINTS):
+            camera = key in CAMERAS
+            topic = config["topics"][key if camera else "feedback_" + key]
+            subscriptions.append(rospy.Subscriber(
+                topic, Image if camera else JointState, buffer.receive, callback_args=key,
+                queue_size=1, buff_size=2 ** 20 if camera else 65536,
+            ))
+        while not rospy.is_shutdown():
+            try:
+                return buffer.read()
+            except RuntimeError:
+                if time.monotonic() >= deadline:
+                    raise
+                time.sleep(0.03)
+        raise RuntimeError("ROS 已关闭")
+    finally:
+        for subscription in subscriptions:
+            subscription.unregister()
+
+
+def check_chunk(actions, arm, waist, measured, mapping):
+    import numpy as np
+
+    chunk = np.asarray(actions)
+    if chunk.shape != (30, 23) or chunk.dtype.kind != "f" or not np.isfinite(chunk).all():
+        raise ValueError("策略输出须为有限浮点数，形状应为 (30, 23)")
+    active = [3, 4, 5, 6, 13, 14, 15, 19] if arm == "left" else [7, 8, 9, 10, 16, 17, 18, 20]
+    targets = np.stack([mapping.model_action_to_hardware_target(action, waist) for action in chunk])
+    if targets.shape != (30, 21) or not np.isfinite(targets).all():
+        raise ValueError("BPX 电机映射无效")
+    selected = targets[:, active]
+    if np.any(selected < mapping.HARDWARE_LOWER[active]) or np.any(selected > mapping.HARDWARE_UPPER[active]):
+        raise ValueError("所选臂或夹爪的预测超出 BPX 硬件限位")
+    return {"action_shape": list(chunk.shape), "motor_shape": list(targets.shape),
+            "selected_motor_indices": active,
+            "first_step_max_delta_rad": float(np.max(np.abs(selected[0] - measured[active])))}
+
+
+def check(args):
+    # The existing Noetic installation owns its image decoder, calibration and wire codec.
+    bridge = args.bridge_dir.expanduser()
+    path = bridge / "config" / "bpx_policy.json"
+    if not path.is_file():
+        raise FileNotFoundError("找不到 BPX 运行配置，请核对 --bridge-dir 和 " + str(path))
+    sys.path.insert(0, str(bridge / "scripts"))
+    import bpx_mapping
+    from ros_image import image_message_to_rgb
+
+    config = json.loads(path.read_text(encoding="utf-8"))
+    for key in ("sensor_timeout_sec", "max_image_skew_sec", "max_feedback_skew_sec"):
+        value = float(config[key])
+        if not math.isfinite(value) or value <= 0:
+            raise ValueError("无效的 BPX 配置：" + key)
+        config[key] = value
+    if type(config["require_eyou_feedback"]) is not bool:
+        raise ValueError("请核对 require_eyou_feedback")
+    vla = yaml.safe_load(args.config.read_text(encoding="utf-8"))["vla"]
+    client = None
+    if args.infer:
+        from openpi_websocket_client import OpenPiWebsocketClient
+
+        if (vla["state_dim"], vla["action_dim"], vla["action_horizon"]) != (23, 23, 30):
+            raise ValueError("请核对一代 BPX 的 23 维状态、23 维动作和 30 步预测")
+        if vla["scheme"] != "ws":
+            raise ValueError("此检查使用一代 BPX 的 ws 客户端")
+        client = OpenPiWebsocketClient(vla["host"], vla["port"], 3.0, vla["inference_timeout_seconds"])
+
+    try:
+        if client:
+            client.connect()
+        samples = capture(config, args.timeout, image_message_to_rgb)
+        waist = samples["eyou"] if "eyou" in samples else config["frozen_waist_position"]
+        measured = bpx_mapping.hardware_feedback_vector(waist, samples["damiao"], samples["feetech"])
+        qpos = bpx_mapping.hardware_feedback_to_model_qpos(waist, samples["damiao"], samples["feetech"])
+        report = {"cameras": {k: list(samples[k].shape) for k in CAMERAS},
+                  "waist_source": "feedback" if "eyou" in samples else "configured_frozen_position",
+                  "qpos_shape": list(qpos.shape), "gripper_angles_rad": measured[19:21].tolist(),
+                  "motion_commands_sent": 0}
+        if client:
+            prompt = validate_prompt(args.infer, args.arm, PROMPTS[args.infer][args.arm])
+            started = time.monotonic()
+            result = client.infer({"images": {k: samples[k] for k in CAMERAS}, "qpos": qpos, "prompt": prompt})
+            report.update(prompt=prompt, inference_ms=round((time.monotonic() - started) * 1000, 1))
+            report.update(check_chunk(result["actions"], args.arm, waist, measured, bpx_mapping))
+        return report
+    finally:
+        if client:
+            client.close()
+
+
+def main():
+    parser = argparse.ArgumentParser(description="BPX ROS1 只读观测和单次推理检查")
+    parser.add_argument("--bridge-dir", type=Path, default=Path.home() / "ROS" / "openpi_bpx_ros1")
+    parser.add_argument("--config", type=Path, default=ROOT / "config.lan.yaml")
+    parser.add_argument("--timeout", type=float, default=10.0)
+    parser.add_argument("--infer", choices=tuple(PROMPTS))
+    parser.add_argument("--arm", choices=ARMS)
+    args = parser.parse_args()
+    if bool(args.infer) != bool(args.arm):
+        parser.error("单次推理需要同时指定 --infer 商品ID 和 --arm left/right")
+    if not math.isfinite(args.timeout) or args.timeout <= 0:
+        parser.error("传感器等待时间须为有限正数")
+    try:
+        print(json.dumps(check(args), ensure_ascii=False, indent=2))
+    except Exception as exc:
+        parser.exit(1, f"BPX 检查失败，{type(exc).__name__}: {exc}\n")
+
+
+if __name__ == "__main__":
+    main()

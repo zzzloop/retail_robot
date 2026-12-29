@@ -1,14 +1,58 @@
 import asyncio
 import unittest
+from pathlib import Path
 from time import monotonic
+from unittest.mock import AsyncMock
+
+import yaml
 
 from hardware.base import Feedback
 from hardware.mock import MockRobot
 from navigation.manual import ManualNavigation
+from navigation.mock import MockNavigation
+from server_client import ServerClient
 from task_engine import TaskEngine
 from vla.client import PROMPTS, validate_prompt
 from vla.completion import CompletionDetector, pick_settings
 from vla.executor import ActionExecutor
+from vla.mock import MockVLA
+
+
+class DisconnectTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        config = yaml.safe_load((Path(__file__).resolve().parents[1] / "config.yaml").read_text(encoding="utf-8"))
+        config["navigation"]["move_seconds"] = 0.01
+        config["mock"]["inference_seconds"] = 0.2
+        self.executor = ActionExecutor(dict(config["vla"], **config["mock"]))
+        self.hardware = MockRobot(config["mock"])
+        self.hardware.apply_action = AsyncMock(wraps=self.hardware.apply_action)
+        self.link = ServerClient(config)
+        self.link.deadline = monotonic() + 3
+        self.engine = TaskEngine(config, MockNavigation(config["navigation"]), self.hardware,
+                                 MockVLA(config["mock"]), self.executor, self.link.live)
+        self.order = {"task_id": "test", "product_id": "chips_red", "arm": "left",
+                      "prompt": PROMPTS["chips_red"]["left"], "simulation": True,
+                      "navigation_mode": "mock", "station_id": "shelf_1"}
+
+    async def test_network_loss_during_inference_does_not_resume_old_actions(self):
+        task = asyncio.create_task(self.engine._execute(self.order))
+        for _ in range(80):
+            await asyncio.sleep(0.01)
+            if self.engine.report.get("prompt_sent"):
+                break
+        self.assertEqual(self.engine.report["phase"], "VLA_PICK")
+        self.engine.connection_failed()
+        await asyncio.wait_for(task, 2)
+        self.hardware.apply_action.assert_not_awaited()
+        self.assertIsNone(self.executor.session_id)
+        self.assertTrue(self.engine.report["safe_recovered"])
+        self.assertEqual(self.engine.report["phase"], "FAILED")
+
+    async def test_delayed_prediction_expires_before_first_action(self):
+        self.executor.max_age = 0.06
+        await self.engine._execute(self.order)
+        self.hardware.apply_action.assert_not_awaited()
+        self.assertIn("过期", self.engine.report["error"])
 
 
 class ExecutorTests(unittest.IsolatedAsyncioTestCase):

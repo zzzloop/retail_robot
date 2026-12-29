@@ -1,4 +1,4 @@
-server_url: "http://192.168.50.227:8080"
+server_url: "http://192.168.50.227:28641"
 robot_token: null                 # 两侧设置相同的 RETAIL_ROBOT_TOKEN。
 poll_seconds: 0.25
 request_timeout_seconds: 1.0
@@ -35,24 +35,28 @@ pick:
 
 vla:
   host: "192.168.50.227"
-  port: 8000
+  port: 28643
   scheme: "ws"
   api_key_env: "RETAIL_OPENPI_API_KEY"
   checkpoint_config: null
   checkpoint_dir: null
-  state_dim: null
-  action_dim: null
-  action_horizon: null
-  execute_steps: 8
-  control_hz: 20
+  # 一代 BPX ROS1 的策略接口；模拟模式使用下方 mock 的维度。
+  state_dim: 23
+  action_dim: 23
+  action_horizon: 30
+  execute_steps: 5
+  control_hz: 30
   inference_timeout_seconds: 8
   action_max_age_seconds: 1.2
   fields:
-    state: null
-    prompt: null
+    state: "qpos"
+    prompt: "prompt"
     actions: "actions"
-    image_container: null
-    cameras: {}
+    image_container: "images"
+    cameras:
+      head: "left_eye"
+      left_wrist: "left_wrist"
+      right_wrist: "right_wrist"
 
 mock:
   state_dim: 3
