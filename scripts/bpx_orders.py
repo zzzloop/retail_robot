@@ -22,6 +22,7 @@ class InferenceOrders:
     waiting_message = "等待管理员确认 π0.5 只读推理"
     start_phase = "VLA_INFERENCE"
     start_message = "已确认，正在调用 π0.5 只读推理"
+    stop_actions = {"pause": "管理员已终止本次订单", "cancel": "管理员已终止本次订单"}
 
     def __init__(self, buffer, infer, operator_timeout):
         self.buffer = buffer
@@ -66,8 +67,11 @@ class InferenceOrders:
             self.fail_active(str(exc))
             return
         self.deadline = monotonic() + self.operator_timeout
-        self._gate(self.confirmation, self.confirmation_label)
+        self._gate(self.confirmation, self.confirmation_text(order))
         self._phase("WAITING_OPERATOR", self.waiting_message)
+
+    def confirmation_text(self, order):
+        return self.confirmation_label
 
     def validate_order(self, order):
         if (order.get("navigation_mode") != self.navigation_mode or order.get("simulation") is not False
@@ -110,9 +114,10 @@ class InferenceOrders:
                     if control["task_id"] == self.report["task_id"]
                     and control["command_id"] not in self.report["ack_controls"]]
         for control in controls:
-            if control["action"] in {"pause", "cancel"}:
+            message = self.stop_actions.get(control["action"])
+            if message:
                 self._ack(control)
-                self.fail_active("管理员已终止本次订单", "CANCELLED")
+                self.fail_active(message, "CANCELLED")
                 return
 
         if phase == "WAITING_OPERATOR":

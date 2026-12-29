@@ -10,6 +10,7 @@ from typing import Any, Dict, Optional
 import msgpack
 import numpy as np
 import websockets.sync.client
+from websockets.protocol import State
 
 
 def _pack_array(obj: Any) -> Any:
@@ -70,7 +71,8 @@ class OpenPiWebsocketClient:
 
     @property
     def connected(self) -> bool:
-        return self._connection is not None
+        connection = self._connection
+        return connection is not None and connection.protocol.state is State.OPEN
 
     def connect(self) -> Dict[str, Any]:
         self.close()
@@ -91,8 +93,8 @@ class OpenPiWebsocketClient:
         except Exception:
             connection.close()
             raise
-        self._connection = connection
         self.metadata = metadata
+        self._connection = connection
         return dict(metadata)
 
     def infer(self, observation: Dict[str, Any]) -> Dict[str, Any]:

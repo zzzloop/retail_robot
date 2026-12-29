@@ -14,20 +14,21 @@ sys.path.insert(0, str(ROOT))
 
 from bpx_monitor import monitor
 from bpx_orders import InferenceOrders, TERMINAL, timestamp
-from check_bpx import require_ros_master
+from check_bpx import ARM_MOTORS, require_ros_master
 
 
-CHECKPOINT = "pi05_bpx_cf_ours/bpx_quad_diff_fm_bs4_v004/49999"
-LEFT = [3, 4, 5, 6, 13, 14, 15, 19]
-LEFT_ARM = LEFT[:-1]
-GRIPPERS = [19, 20]
-MAX_GRASP_SECONDS = 20.0
-MAX_POSE_SECONDS = 45.0
+ARM_LABELS = {"left": "左臂", "right": "右臂"}
+ARM_COMMAND_NAMES = {
+    "left": ("damiao_motor1", "damiao_motor2", "damiao_motor3", "damiao_motor4",
+             "feetech_motor3", "feetech_motor4", "feetech_motor5", "feetech_motor9"),
+    "right": ("damiao_motor5", "damiao_motor6", "damiao_motor7", "damiao_motor8",
+              "feetech_motor6", "feetech_motor7", "feetech_motor8", "feetech_motor10"),
+}
+FIRST_GRIPPER = 19
 MAX_ACTION_AGE = 1.2
 WATCHDOG_AGE = 1.0
 FEETECH_VALID_TOPIC = "/feetech_feedback_valid_mask"
 FEETECH_COMPLETE_MASK = (1 << 10) - 1
-FEETECH_MAX_AGE = 0.15
 RETAIL_COMMAND_TOPIC = "/retail_bpx/arm_commands"
 
 
@@ -48,7 +49,6 @@ def make_bridge(stock):
             self.feetech_mask = None
             self.feetech_samples_at = [-float("inf")] * 10
             self.trial = None
-            self.used = False
             self.outcome = {}
             super().__init__(config)
             self.subscribers.append(stock.rospy.Subscriber(
@@ -68,9 +68,8 @@ def make_bridge(stock):
             if self.feetech_mask is None:
                 return "等待 Feetech 有效反馈 /feetech_feedback_valid_mask"
             # The driver retains the last accepted position when a servo is absent from a batch.
-            max_age = min(FEETECH_MAX_AGE, self.sensor_timeout_sec)
             stale = [str(index) for index, sample_at in enumerate(self.feetech_samples_at, 1)
-                     if now - sample_at > max_age]
+                     if now - sample_at > self.sensor_timeout_sec]
             if stale:
                 return f"Feetech 舵机有效反馈超时：ID {', '.join(stale)}"
             return ""
@@ -172,6 +171,11 @@ def make_bridge(stock):
                 return "零售动作专用话题出现额外连接"
             if not self.network_connected or not self.client.connected:
                 return "OpenPI 连接中断"
+            metadata = self.client.metadata
+            if (metadata.get("action_horizon"), metadata.get("raw_action_dim")) != (self.action_horizon, mapping.MODEL_DIM):
+                return "当前模型未声明兼容的一代 BPX 30×23 动作接口"
+            if self.trial is not None and self.trial["policy_metadata"] is not metadata:
+                return "实机订单的 OpenPI 连接发生变化"
             eyou_time = self.feedback_times.get("eyou")
             waist_reason = ""
             if eyou_time is not None and now - eyou_time > self.sensor_timeout_sec:
@@ -193,8 +197,8 @@ def make_bridge(stock):
 
         def readiness(self):
             with self.lock:
-                if self.used:
-                    return "本次实机试验已结束，现场检查后可重启进程复测"
+                if self.trial is not None:
+                    return "BPX 实机订单正在执行"
                 if not self.publish_commands:
                     return "原 BPX 配置处于 DRY-RUN"
                 return self._guard_reason(time.monotonic())
@@ -209,6 +213,8 @@ def make_bridge(stock):
                 reason = self.readiness()
                 if reason or permit <= time.monotonic():
                     raise RuntimeError(reason or "实机执行授权已过期")
+                motors = ARM_MOTORS[order["arm"]]
+                policy_metadata = self.client.metadata
                 measured = self._measured()
                 outside = np.flatnonzero((measured < mapping.HARDWARE_LOWER) | (measured > mapping.HARDWARE_UPPER))
                 if outside.size:
@@ -217,12 +223,11 @@ def make_bridge(stock):
                 result = super().set_start_pose()
                 if not result["ok"]:
                     raise RuntimeError(result.get("error") or "BPX 拒绝回位")
-                self.used = True
                 self.trial = {"id": order["task_id"], "prompt": order["prompt"], "permit": permit,
+                              "motors": motors, "policy_metadata": policy_metadata,
                               "waist": measured[:3].copy(), "last": None, "sent": 0, "active": False,
                               "waist_measured": "eyou" in self.feedback_times,
-                              "inference_baseline": self.inference_count,
-                              "deadline": time.monotonic() + MAX_POSE_SECONDS}
+                              "inference_baseline": self.inference_count}
                 self.outcome = {}
                 self._enforce(time.monotonic())
                 return self._snapshot()
@@ -251,8 +256,7 @@ def make_bridge(stock):
                             self._finish_locked(result.get("error") or "BPX 拒绝启用策略")
                         else:
                             self.trial["active"] = True
-                            self.trial["deadline"] = now + MAX_GRASP_SECONDS
-                            self.trial["first_action_deadline"] = now + 3.0
+                            self.trial["first_action_deadline"] = now + float(self.config["inference_timeout_sec"])
                 return self._snapshot()
 
         def _snapshot(self):
@@ -277,10 +281,8 @@ def make_bridge(stock):
             reason = self._guard_reason(now)
             if now >= trial["permit"]:
                 reason = "零售订单通信授权过期"
-            elif now >= trial["deadline"]:
-                reason = "左臂抓取到达 20 秒上限" if trial["active"] else "双臂回位超过 45 秒"
             elif trial["active"] and not trial["sent"] and now >= trial["first_action_deadline"]:
-                reason = "3 秒内未收到可执行的首个动作块"
+                reason = "等待首个 π0.5 动作块超时"
             if reason:
                 self._finish_locked(reason)
 
@@ -319,7 +321,7 @@ def make_bridge(stock):
                     all(now - self.feedback_times.get(key, float("-inf")) <= self.sensor_timeout_sec
                         for key in ("damiao", "feetech"))):
                 measured = self._measured()
-                indices = LEFT_ARM if trial["active"] else list(range(3, GRIPPERS[0]))
+                indices = trial["motors"][:-1] if trial["active"] else list(range(3, FIRST_GRIPPER))
                 hold[indices] = np.clip(measured[indices], mapping.HARDWARE_LOWER[indices], mapping.HARDWARE_UPPER[indices])
             try:
                 super()._publish_command(hold)
@@ -348,18 +350,21 @@ def make_bridge(stock):
                     return
                 previous = trial["last"]
                 target = previous.copy()
+                motors = trial["motors"]
+                arm_axes = motors[:-1]
+                gripper = motors[-1]
                 step = self.start_pose_max_step.copy()
-                step[LEFT_ARM] = np.minimum(step[LEFT_ARM], 0.2 / self.control_rate_hz)
-                step[LEFT[-1]] = min(step[LEFT[-1]], 0.35 / self.control_rate_hz)
-                target[LEFT] += np.clip(command[LEFT] - previous[LEFT], -step[LEFT], step[LEFT])
+                step[arm_axes] = np.minimum(step[arm_axes], 0.2 / self.control_rate_hz)
+                step[gripper] = min(step[gripper], 0.35 / self.control_rate_hz)
+                target[motors] += np.clip(command[motors] - previous[motors], -step[motors], step[motors])
                 measured = self._measured()
                 lead = stock.START_POSE_TRACKING_WINDOW_RAD
-                lo = np.maximum(previous[LEFT_ARM] - step[LEFT_ARM], measured[LEFT_ARM] - lead)
-                hi = np.minimum(previous[LEFT_ARM] + step[LEFT_ARM], measured[LEFT_ARM] + lead)
+                lo = np.maximum(previous[arm_axes] - step[arm_axes], measured[arm_axes] - lead)
+                hi = np.minimum(previous[arm_axes] + step[arm_axes], measured[arm_axes] + lead)
                 if np.any(lo > hi):
-                    self._finish_locked("左臂实测位置已脱离跟随范围")
+                    self._finish_locked("执行臂实测位置已脱离跟随范围")
                     return
-                target[LEFT_ARM] = np.clip(target[LEFT_ARM], lo, hi)
+                target[arm_axes] = np.clip(target[arm_axes], lo, hi)
             target = np.clip(target, mapping.HARDWARE_LOWER, mapping.HARDWARE_UPPER)
             super()._publish_command(target)
             trial["last"] = target
@@ -372,10 +377,10 @@ def make_bridge(stock):
 class PickOrders(InferenceOrders):
     navigation_mode = "bpx_pick"
     confirmation = "confirm_bpx_pick"
-    confirmation_label = "确认底盘已物理固定、双臂活动范围无人、急停可用。确认后双臂回位，随后执行左臂抓蓝色薯片。"
-    waiting_message = "等待管理员确认 BPX 双臂回位和左臂实机抓取"
+    waiting_message = "等待管理员启动策略控制"
     start_phase = "BPX_START_POSE"
     start_message = "已确认，准备执行 BPX 双臂回位"
+    stop_actions = dict(InferenceOrders.stop_actions, stop_bpx_pick="管理员已停止控制")
 
     def __init__(self, bridge, timeout):
         super().__init__(bridge, None, timeout)
@@ -384,14 +389,19 @@ class PickOrders(InferenceOrders):
 
     def validate_order(self, order):
         super().validate_order(order)
-        if (order["product_id"], order["arm"], order.get("checkpoint")) != ("chips_blue", "left", CHECKPOINT):
-            raise ValueError("实机台架只执行 49999 左臂抓蓝色薯片")
+        checkpoint = order.get("checkpoint")
+        if not isinstance(checkpoint, str) or not checkpoint.startswith("pi05_bpx_"):
+            raise ValueError("实机台架需要管理员启动兼容的 BPX π0.5 检查点")
+
+    def confirmation_text(self, order):
+        return ("确认底盘已固定、机械臂范围无人、急停可用。确认后先回位，再执行以下策略。\n"
+                f"{ARM_LABELS[order['arm']]} · {order['checkpoint']}\n{order['prompt']}")
 
     def status(self):
         if self.report:
             return False, self.report["message"]
         error = self.bridge.readiness()
-        return not error, error or "可接单 · BPX 左臂实机测试"
+        return not error, error or "可接单 · BPX 单臂实机测试"
 
     def fail_active(self, message, phase="FAILED"):
         if self.report and self.report["phase"] not in TERMINAL and self.started:
@@ -432,10 +442,10 @@ class PickOrders(InferenceOrders):
             return
         if state["stage"] == "pick" and self.report["phase"] == "BPX_START_POSE":
             self.report["pick_started_at"] = timestamp()
-            self._phase("VLA_PICK", "双臂已回位，49999 正在执行左臂抓取")
+            self._phase("VLA_PICK", f"双臂已回位，正在执行{ARM_LABELS[self.order['arm']]}策略")
         if state["sent"] and not self.report.get("wait"):
             self._gate("confirm_pick", "确认商品已抓稳。确认后停止策略并保持夹爪当前目标。")
-            self._phase("VLA_PICK", "正在执行左臂抓取，抓稳后请确认停止")
+            self._phase("VLA_PICK", f"正在执行{ARM_LABELS[self.order['arm']]}抓取")
         for control in controls:
             if self._match(control):
                 self._ack(control)
@@ -483,10 +493,9 @@ def main():
         retail = yaml.safe_load(args.config.resolve().read_text(encoding="utf-8"))
         if (stock.bpx_mapping.HARDWARE_DIM, stock.bpx_mapping.MODEL_DIM, config["action_horizon"]) != (21, 23, 30):
             raise ValueError("此模式需要一代 BPX 的 21 电机与 30×23 策略映射")
-        if [stock.bpx_mapping.COMMAND_NAMES[i] for i in LEFT] != [
-                "damiao_motor1", "damiao_motor2", "damiao_motor3", "damiao_motor4",
-                "feetech_motor3", "feetech_motor4", "feetech_motor5", "feetech_motor9"]:
-            raise ValueError("原 BPX 桥的左臂命令顺序与一代设备不符")
+        for arm, indices in ARM_MOTORS.items():
+            if tuple(stock.bpx_mapping.COMMAND_NAMES[i] for i in indices) != ARM_COMMAND_NAMES[arm]:
+                raise ValueError(f"原 BPX 桥的{ARM_LABELS[arm]}命令顺序与一代设备不符")
         if not config["publish_commands"]:
             raise ValueError("原 BPX 配置为 DRY-RUN，请核对现场已验收的实机配置")
         if (config["server_host"], config["server_port"]) != (retail["vla"]["host"], retail["vla"]["port"]):

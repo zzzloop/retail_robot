@@ -19,6 +19,7 @@ from vla.client import ARMS, PROMPTS, validate_prompt
 
 
 CAMERAS = ("left_eye", "left_wrist", "right_wrist")
+ARM_MOTORS = {"left": [3, 4, 5, 6, 13, 14, 15, 19], "right": [7, 8, 9, 10, 16, 17, 18, 20]}
 JOINTS = {"eyou": 3, "damiao": 8, "feetech": 10}
 SHAPE = (360, 640, 3)
 ROS_MASTER_TIMEOUT_SEC = 2.0
@@ -198,7 +199,7 @@ def check_chunk(actions, arm, waist, measured, mapping):
     chunk = np.asarray(actions)
     if chunk.shape != (30, 23) or chunk.dtype.kind != "f" or not np.isfinite(chunk).all():
         raise ValueError("策略输出须为有限浮点数，形状应为 (30, 23)")
-    active = [3, 4, 5, 6, 13, 14, 15, 19] if arm == "left" else [7, 8, 9, 10, 16, 17, 18, 20]
+    active = ARM_MOTORS[arm]
     targets = np.stack([mapping.model_action_to_hardware_target(action, waist) for action in chunk])
     if targets.shape != (30, 21) or not np.isfinite(targets).all():
         raise ValueError("BPX 电机映射无效")
