@@ -2,8 +2,28 @@ import argparse
 import asyncio
 import logging
 import os
+import shutil
+import sys
 from math import isfinite
 from pathlib import Path
+
+
+def ensure_order_environment():
+    # Noetic uses system Python 3.8. Only the order process needs the newer environment.
+    if sys.version_info >= (3, 10):
+        return
+    conda = os.getenv("CONDA_EXE") or shutil.which("conda")
+    if conda and not os.getenv("RETAIL_CONDA_RETRY"):
+        os.environ["RETAIL_CONDA_RETRY"] = "1"
+        print(f"当前解释器为 {sys.executable}，改用 retail_robot 环境启动订单进程。", flush=True)
+        os.execv(conda, [conda, "run", "--no-capture-output", "-n", "retail_robot",
+                         "python", str(Path(__file__).resolve()), *sys.argv[1:]])
+    sys.exit(f"当前解释器 {sys.executable} 为 Python {sys.version.split()[0]}，订单程序需要 3.10+。"
+             "请先运行 conda activate retail_robot，再启动 main.py。")
+
+
+if __name__ == "__main__":
+    ensure_order_environment()
 
 import yaml
 
@@ -41,9 +61,15 @@ def prepare_config(config):
         raise ValueError("实机需明确启用动作、配置 OpenPI 并选择 manual 或 external 导航")
     if not real and (nav == "external" or vla != "mock"):
         raise ValueError("模拟硬件仅支持 MockVLA 与 mock/manual 导航")
-    config["robot_token"] = os.getenv("RETAIL_ROBOT_TOKEN") or config["robot_token"]
-    if not config["robot_token"] or (real and config["robot_token"] == "local-demo-robot"):
-        raise ValueError("实机和跨主机部署需要双方配置相同的独立令牌")
+    auth_mode = config.get("robot_auth", "token")
+    if auth_mode == "ip":
+        config["robot_token"] = None
+    elif auth_mode == "token":
+        config["robot_token"] = os.getenv("RETAIL_ROBOT_TOKEN") or config.get("robot_token")
+        if not config["robot_token"] or (real and config["robot_token"] == "local-demo-robot"):
+            raise ValueError("令牌模式须配置独立的 robot_token；实验室请使用最新 config.lan.yaml")
+    else:
+        raise ValueError("robot_auth 必须为 ip 或 token")
 
     for key in ("poll_seconds", "request_timeout_seconds", "lease_seconds", "hardware_call_timeout_seconds",
                 "operator_timeout_seconds", "base_stop_timeout_seconds"):

@@ -1,5 +1,5 @@
 server_url: "http://192.168.50.227:28641"
-robot_token: null                 # 两侧设置相同的 RETAIL_ROBOT_TOKEN。
+robot_auth: ip                    # 服务端核对工控机来源 IP。
 poll_seconds: 0.25
 request_timeout_seconds: 1.0
 lease_seconds: 1.5

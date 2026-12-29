@@ -9,11 +9,12 @@
 
 默认连接 http://127.0.0.1:28641，使用模拟硬件、模拟导航和模拟 VLA。
 
-在实验室工控机 192.168.50.120 上使用 config.lan.yaml。它将订单服务指向 192.168.50.227:28641，并把 OpenPI 推理地址预设为 192.168.50.227:28643。为两个进程设置相同的 RETAIL_ROBOT_TOKEN 后启动。
+在实验室工控机 192.168.50.120 上使用 config.lan.yaml。它将订单服务指向 192.168.50.227:28641，并把 OpenPI 推理地址预设为 192.168.50.227:28643。局域网配置使用 robot_auth: ip，服务器检查工控机来源地址，无需令牌。旧配置副本也可在两侧增加顶层字段 robot_auth: ip，服务器保留 robot_allowed_ip。
 
+    conda activate retail_robot
     python main.py --config config.lan.yaml
 
-局域网配置默认以模拟模式联调。接入实机时，可复制为 config.local.yaml 并通过 --config 指定，在副本中设置硬件、模型字段和动作参数。
+局域网配置默认以模拟模式联调。误用旧版系统 Python 时，启动入口会尝试从现有 Conda 运行 retail_robot 环境。接入实机时，可复制为 config.local.yaml 并通过 --config 指定，在副本中设置硬件、模型字段和动作参数。
 
 ## 无线链路排查
 
@@ -22,7 +23,7 @@
     bash scripts/wifi_link.sh
     bash scripts/wifi_link.sh watch
 
-如果无线省电处于开启状态，可以在设备空闲时执行 `bash scripts/wifi_link.sh power-test`。它会尝试临时关闭省电，测量 105 秒，退出时还原。只有测试确实改善链路时，才考虑用 `bash scripts/wifi_link.sh save-power-off` 保存到该网络配置，在下次连接时生效。保持现有 SSH 会话，脚本不会主动断开网卡。
+如果无线省电处于开启状态，可以在设备空闲时执行 `bash scripts/wifi_link.sh power-test`。它会尝试临时关闭省电，测量 105 秒，退出时还原。可对照 Unix 时间检查丢包是否与驱动报告的扫描或重连事件重合。若关闭省电确实改善链路，用 `bash scripts/wifi_link.sh save-power-off` 对当前网卡生效，并保存到该网络配置。脚本不会主动断开网卡。
 
 ## 一代 BPX 只读检查
 
@@ -38,6 +39,15 @@
     /usr/bin/python3 scripts/check_bpx.py --infer chips_blue --arm left
 
 单次检查只订阅 ROS 反馈，验证预测的 30×23 动作块，计算 21 电机映射并检查所选手臂的限位。这个脚本没有电机发布器。底盘驻停、独占控制和持续夹持仍需要在真实控制器上验证。
+
+## 一代 TRACER 底盘独立检查
+
+在已运行的 ROS1 系统上，从独立终端检查现有话题和状态。使用 --seconds 0 仅查询 ROS 图，默认再采样 3 秒 /tracer_status。脚本不启动底盘驱动，不切换控制模式，不发布 /cmd_vel，也不向订单流程授予移动许可。
+
+    source ~/ROS/tracer_ws/devel/setup.bash
+    /usr/bin/python3 scripts/check_chassis.py
+
+若尚无对应工作区，可在已有 ROS 环境先用 `/usr/bin/python3 scripts/check_chassis.py --seconds 0`。确认实际节点名、命令发布者与反馈源后，再单独核对控制权、反馈是否来自当前 CAN 数据和底层制动联锁。旧版驱动启动过程中会调用 EnableCommandedMode，检查时仅使用现场已有节点。
 
 ## 导航和人工联调
 
@@ -65,7 +75,7 @@
 3. hold 须返回真实控制器进入保持的确认，preserve_grip 为 true 时保持夹持。release_to_operator(arm=...) 在前台驻停且操作员确认安全接收后被调用，只释放订单选择的夹爪。适配器同时核对本机交付联锁。place_product 预留给以后独立验证过的放置技能。
 4. 优先用 pick.mode: manual。操作员检查商品已抓牢、机械臂已撤离且处于安全运输姿态，再确认。feedback(arm=...) 返回模型需要的完整状态，以及所选臂的夹爪数据和真实 shelf_clear。必须在 Feedback.gripper_arm 填写这组夹爪数据的实际来源侧，工控机会核对它与订单一致。可分别在 pick.arm_profiles.left 和 pick.arm_profiles.right 配置 transport_joints、joint_tolerance、max_joint_speed、gripper_ranges，覆盖公共配置。运输关节向量与 feedback.joint_positions 使用同一维度、顺序和单位。反馈模式要求连续稳定样本；人工确认仍会核对驻停、可读取的撤离反馈和已配置的运输姿态。
 5. 有预览需求时，实现 camera_previews，返回 head、left_wrist、right_wrist 的缓存 JPEG，单帧不超过约 200 KB。将 camera_preview_seconds 设为 1 起步，按带宽和设备负载调整。
-6. 在底盘固定条件下验证抓取、动作失效和夹持保持后，再尝试 manual 往返。实机配置需同时设置 hardware_mode: real、vla_mode: openpi、navigation_mode: manual 或 external、real_motion_enabled: true，并提供真实适配器、模型字段及独立通信令牌。实机失败或取消后会在工控机锁定新任务。由现场操作员检查并恢复设备，之后重启工控机，适配器 ready 通过才重新接单。
+6. 在底盘固定条件下验证抓取、动作失效和夹持保持后，再尝试 manual 往返。实机配置需同时设置 hardware_mode: real、vla_mode: openpi、navigation_mode: manual 或 external、real_motion_enabled: true，并提供真实适配器及模型字段。实机失败或取消后会在工控机锁定新任务。由现场操作员检查并恢复设备，之后重启工控机，适配器 ready 通过才重新接单。
 
 通信中断后会停止新动作并尝试确认底盘停稳和控制器保持。网页暂停和硬件急停用途不同，现场急停走原有控制链路。
 

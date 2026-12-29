@@ -43,7 +43,8 @@ class ServerClient:
 
     async def run(self, engine):
         url = self.config["server_url"].rstrip("/") + "/api/robot/sync"
-        headers = {"X-Robot-Token": self.config["robot_token"]}
+        token = self.config.get("robot_token")
+        headers = {"X-Robot-Token": token} if token else {}
         async with httpx.AsyncClient(headers=headers, trust_env=False) as client:
             failures = 0
             last_success = monotonic()
